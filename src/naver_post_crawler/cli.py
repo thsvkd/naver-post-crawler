@@ -14,6 +14,7 @@ from pathlib import Path
 import click
 from rich.console import Console, Group
 from rich.live import Live
+from rich.markup import escape
 from rich.panel import Panel
 from rich.progress import (
     BarColumn,
@@ -47,7 +48,7 @@ from .failures import FailureStore
 from .log import setup_logging
 from .parser import parse_cafe_body
 from .source import PostSource
-from .writer import saved_log_nos
+from .writer import saved_log_nos, write_merged
 
 console = Console()
 logger = logging.getLogger(__name__)
@@ -373,7 +374,21 @@ def _backup(
         counts.get(Outcome.SKIPPED_FAILED, 0),
         counts.get(Outcome.FAILED, 0),
     )
-    _print_summary(counts, out_dir)
+    # 이번 실행 대상이 아니라 출력 폴더의 현재 상태 전체를 합친다(D-2). 중단·일부
+    # 실패 시에도 이 지점에 도달하므로 진행분만으로도 합본이 만들어진다(D-8).
+    # 합본은 파생물이다(D-11) — 실패해도 개별 글은 이미 저장돼 있으므로 크롤링
+    # 자체의 성공 보고(결과표·저장 위치)를 막아서는 안 된다. 경고로만 안내한다.
+    try:
+        merged_path = write_merged(out_dir)
+    except Exception as exc:
+        logger.warning("합본 생성 실패", exc_info=True)
+        merged_path = None
+        # escape()가 핵심이다. 예외 메시지는 사용자 제어 영역(파일 경로 등)을 담을 수
+        # 있어, f-string으로 그대로 마크업에 두르면 rich가 그 안의 대괄호까지 태그로
+        # 해석해 조용히 지운다(예외도 나지 않는다). 이 문구의 존재 이유가 정확한 실패
+        # 사유 전달인데, 그 정보가 잘리면 목적이 무너진다.
+        console.print(f"[yellow]전체 합본 생성 실패:[/yellow] {escape(str(exc))}")
+    _print_summary(counts, out_dir, merged_path)
     _print_failures(failed_results)
 
 
@@ -478,7 +493,7 @@ def _recent_line(result: PostResult) -> Text:
     return line
 
 
-def _print_summary(counts: Counter[Outcome], out_dir: Path) -> None:
+def _print_summary(counts: Counter[Outcome], out_dir: Path, merged_path: Path | None) -> None:
     table = Table(title="백업 결과", show_header=True, header_style="bold")
     table.add_column("구분")
     table.add_column("건수", justify="right")
@@ -486,7 +501,14 @@ def _print_summary(counts: Counter[Outcome], out_dir: Path) -> None:
         label, style, _icon = _OUTCOME_STYLE[outcome]
         table.add_row(f"[{style}]{label}[/{style}]", str(counts.get(outcome, 0)))
     console.print(table)
-    console.print(f"저장 위치: [bold]{out_dir.resolve()}[/bold]")
+    # escape()가 핵심이다. 출력 경로는 사용자가 --out-dir 등으로 지정하는 사용자 제어
+    # 영역이라, f-string으로 그대로 마크업에 두르면 rich가 경로 안의 대괄호까지 태그로
+    # 해석해 조용히 지운다(예외도 나지 않는다). 저장 위치를 정확히 알리는 것이 이 문구의
+    # 존재 이유이므로 경로가 틀리게 나오면 목적이 무너진다.
+    console.print(f"저장 위치: [bold]{escape(str(out_dir.resolve()))}[/bold]")
+    # 합본이 실제로 만들어졌을 때만 안내한다 — 없는 파일 경로를 알려주면 혼동만 준다.
+    if merged_path is not None:
+        console.print(f"전체 합본: [bold]{escape(str(merged_path.resolve()))}[/bold]")
 
 
 def _print_failures(failures: list[PostResult]) -> None:

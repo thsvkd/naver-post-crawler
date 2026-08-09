@@ -17,6 +17,16 @@ _ILLEGAL_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _WHITESPACE = re.compile(r"\s+")
 # 파일명 끝의 ``_<logNo>.txt``에서 logNo를 뽑는 패턴.
 _LOG_NO_RE = re.compile(r"_(\d+)\.txt$")
+# 파일명 선두의 순번 접두사(``0001_...``)를 뽑는 패턴. 위 _LOG_NO_RE(말미 logNo)와는
+# 다른 패턴이다 — 이 규칙 하나로 합본 자신(``_전체.txt``)과 순번 없는 파일
+# (``cookies.txt``)을 동시에 걸러낸다.
+_SEQ_PREFIX_RE = re.compile(r"^(\d+)_")
+
+# 전체 합본 txt의 고정 파일명. 옵션으로 노출하지 않는다(사용자가 바꾸면 "합본 자신을
+# 입력에서 제외" 판정이 사용자 입력에 의존하게 된다).
+MERGED_FILENAME = "_전체.txt"
+# 합본 구분선의 총 길이. 기존 render_document의 '='×60 헤더선과 폭을 맞춘다.
+_SEPARATOR_WIDTH = 60
 
 # 대부분의 파일시스템은 파일명을 255바이트로 제한한다. 한글은 UTF-8에서
 # 글자당 3바이트라 글자 수로 자르면 한계를 넘을 수 있으므로 바이트로 자른다.
@@ -93,3 +103,51 @@ def write_post(out_dir: Path, seq: int, post: Post) -> Path:
     tmp.write_text(render_document(post), encoding="utf-8")
     tmp.replace(path)  # 원자적 교체: 완성된 파일만 노출된다.
     return path
+
+
+def _merge_separator(seq: int) -> str:
+    """글 사이에 넣는 순번 구분선을 만든다.
+
+    ``" [seq] "`` 라벨을 가운데 두고 좌우를 '─'로 채워 총 길이를 60자로 맞춘다.
+    순번이 5자리를 넘어 라벨이 길어져도(``[10000]``) 좌우 채움을 그때그때
+    다시 계산하므로 총 길이는 그대로 60자로 유지된다.
+    """
+    label = f" [{seq:04d}] "
+    fill = _SEPARATOR_WIDTH - len(label)
+    left = fill // 2
+    right = fill - left
+    return "─" * left + label + "─" * right
+
+
+def write_merged(out_dir: Path) -> Path | None:
+    """출력 폴더에 저장된 모든 글을 순번 오름차순으로 하나의 txt로 합친다.
+
+    이번 실행에서 받은 글이 아니라 폴더에 현재 저장돼 있는 모든 글이 대상이다
+    (증분 실행이라도 매번 폴더 전체를 다시 스캔한다). 선두에 순번 접두사가 있는
+    txt만 대상으로 삼는 규칙 하나가 합본 자신과 순번 없는 파일을 함께 걸러낸다.
+    대상 글이 하나도 없으면 아무 것도 만들지 않고 ``None``을 반환한다. 재실행
+    시 이어붙이지 않고 덮어쓴다.
+    """
+    if not out_dir.exists():
+        return None
+
+    targets: list[tuple[int, Path]] = []
+    for path in out_dir.glob("*.txt"):
+        match = _SEQ_PREFIX_RE.match(path.name)
+        if match:
+            targets.append((int(match.group(1)), path))
+    if not targets:
+        return None
+    targets.sort(key=lambda item: item[0])
+
+    merged_path = out_dir / MERGED_FILENAME
+    tmp = merged_path.with_name(f"{merged_path.name}.part")
+    with tmp.open("w", encoding="utf-8") as dst:
+        for i, (seq, path) in enumerate(targets):
+            if i > 0:
+                dst.write("\n" + _merge_separator(seq) + "\n\n")
+            with path.open("r", encoding="utf-8") as src:
+                for line in src:
+                    dst.write(line)
+    tmp.replace(merged_path)  # 원자적 교체: 완성된 파일만 노출된다.
+    return merged_path

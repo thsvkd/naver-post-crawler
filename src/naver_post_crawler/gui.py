@@ -48,6 +48,7 @@ from .failures import FailureStore
 from .log import setup_logging
 from .parser import parse_cafe_body
 from .source import PostSource
+from .writer import write_merged
 
 logger = logging.getLogger(__name__)
 
@@ -676,7 +677,19 @@ class CrawlerGUI:
             self._set_running(False)
             return
 
-        self._finish(counts, interrupted)
+        # 이번 실행 대상이 아니라 출력 폴더의 현재 상태 전체를 합친다(D-2). 중지
+        # 시에도 이 지점에 도달하므로 진행분만으로도 합본이 만들어진다(D-8).
+        # 합본은 파생물이다(D-11) — 실패해도 개별 글은 이미 저장돼 있으므로 여기서
+        # 예외가 새면 _finish에 닿지 못해 시작 버튼이 앱 재시작까지 고착된다.
+        # `_check_updates`/`_download_and_apply`와 같은 패턴으로 잡아 상태만 알린다.
+        try:
+            merged_path = write_merged(out_dir)
+            merge_error: Exception | None = None
+        except Exception as exc:
+            logger.warning("합본 생성 실패", exc_info=True)
+            merged_path = None
+            merge_error = exc
+        self._finish(counts, interrupted, merged_path, merge_error)
 
     def _read_options(self) -> dict[str, object]:
         try:
@@ -786,14 +799,29 @@ class CrawlerGUI:
         ]
         return "  ·  ".join(parts)
 
-    def _finish(self, counts: Counter[Outcome], interrupted: bool) -> None:
+    def _finish(
+        self,
+        counts: Counter[Outcome],
+        interrupted: bool,
+        merged_path: Path | None,
+        merge_error: Exception | None = None,
+    ) -> None:
+        # 합본이 실제로 만들어졌을 때만 위치를 덧붙인다 — 없는 파일 경로를
+        # 안내하면 혼동만 준다. 실패했을 때는 사유를 알린다(D-11) — 개별 글은
+        # 이미 저장돼 있으므로 크롤링 자체의 완료/중단 문구는 그대로 보여 준다.
+        if merge_error is not None:
+            merged_note = f" (전체 합본 생성 실패: {merge_error})"
+        elif merged_path is not None:
+            merged_note = f" (전체 합본: {merged_path})"
+        else:
+            merged_note = ""
         if interrupted:
             self._set_status(
-                "중단됨 — 받은 글은 저장되었습니다. 다시 시작하면 이어서 진행합니다.",
+                "중단됨 — 받은 글은 저장되었습니다. 다시 시작하면 이어서 진행합니다." + merged_note,
                 ft.Colors.AMBER,
             )
         else:
-            self._set_status("완료", ft.Colors.GREEN)
+            self._set_status("완료" + merged_note, ft.Colors.GREEN)
         self.counts_text.value = self._counts_line(counts)
         self.open_btn.disabled = False
         self._set_running(False)

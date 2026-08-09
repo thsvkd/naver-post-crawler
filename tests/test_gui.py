@@ -19,8 +19,12 @@ import pytest
 import naver_post_crawler.cookie_login as cookie_login_mod
 import naver_post_crawler.gui as gui_mod
 from naver_post_crawler.cookie import CookieMigration, MigrationResult, app_data_dir
+from naver_post_crawler.crawler import CrawlPlan, Outcome, PostResult
 from naver_post_crawler.errors import CredentialStoreError
+from naver_post_crawler.failures import FailureStore
 from naver_post_crawler.gui import CrawlerGUI, _first_picked_path
+from naver_post_crawler.models import Post, PostMeta
+from naver_post_crawler.writer import MERGED_FILENAME, write_post
 
 
 def _helper_const(name: str) -> str:
@@ -847,3 +851,297 @@ def test_stale_loss_notice_disappears_after_a_successful_save(
     assert calls[-1][1] == ft.Colors.RED, "평문은 아직 남아 있으므로 경고는 유지된다"
     assert "풀렸습니다" not in message, "방금 로그인했는데 로그인이 풀렸다고 하면 안 된다"
     assert str(leftover) in message, "지워야 할 파일은 계속 알려야 한다"
+
+
+# -- 전체 합본 txt(merged) 생성 배선 -----------------------------------------------
+# docs/handoff-merged-txt.md §4 인수 기준. covers 태그는 그 문서의 Test-N.
+# _crawl()이 완료 직전(_finish 호출 전)에 write_merged를 부르는지를, 실제 파일을
+# 남기는 가짜 크롤러로 _crawl()을 직접 호출해(스레드 디스패치는 건너뛴다) 검증한다.
+
+
+class _FakeCrawlPage:
+    """``_crawl()``이 건드리는 ``page.update()``만 흉내내는 대역."""
+
+    def update(self) -> None:
+        return None
+
+
+class _FakeSource:
+    """``with client:``만 통과시키는 대역 — 실제 네트워크는 만들지 않는다."""
+
+    def __enter__(self) -> _FakeSource:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+
+_MERGE_META_BASE_MS = 1692576000000  # 2023-08-21 09:00 KST
+
+
+def _gui_meta(log_no: int, title: str) -> PostMeta:
+    return PostMeta(
+        log_no=log_no, title=title, add_date_ms=_MERGE_META_BASE_MS, is_anniversary=False
+    )
+
+
+class _GuiScriptedCrawler:
+    """``_crawl()``이 기대하는 최소 인터페이스(``build_plan(on_collect=)``·``run``)를
+    흉내내며, 실제로 ``write_post``로 파일을 남기는 가짜 크롤러.
+    """
+
+    def __init__(
+        self,
+        out_dir: Path,
+        posts: list[Post],
+        *,
+        stop_after: int | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> None:
+        self._out_dir = out_dir
+        self._posts = posts
+        self._stop_after = stop_after
+        self._stop_event = stop_event
+
+    def build_plan(self, on_collect: object = None) -> CrawlPlan:
+        return CrawlPlan(targets=[p.meta for p in self._posts], skipped_anniversary=0)
+
+    def run(self, plan: CrawlPlan):
+        for seq, meta in enumerate(plan.targets, start=1):
+            post = next(p for p in self._posts if p.meta.log_no == meta.log_no)
+            if self._stop_after is not None and seq == self._stop_after + 1:
+                # 중지 버튼을 누른 상황을 흉내낸다. 실제 Crawler._process_one
+                # (crawler.py:177-179)처럼 파일은 이미 쓴 뒤에 결과를 yield한다 —
+                # _crawl()의 바깥 루프가 이 결과를 받자마자 중단 플래그를 보고
+                # counts에서는 버리지만, 디스크에는 이 글이 이미 남아 있다.
+                assert self._stop_event is not None
+                path = write_post(self._out_dir, seq, post)
+                self._stop_event.set()
+                yield PostResult(seq, plan.total, meta, Outcome.WRITTEN, path=path)
+                return
+            path = write_post(self._out_dir, seq, post)
+            yield PostResult(seq, plan.total, meta, Outcome.WRITTEN, path=path)
+
+
+def _crawl_ready_gui(out_dir: Path) -> CrawlerGUI:
+    """``_crawl()``을 직접 호출하는 데 필요한 컨트롤만 갖춘 인스턴스.
+
+    합본 배선(``gui.py:679`` ``self._finish(...)`` 직전)을 검증하려면 실제 크롤링
+    흐름(``_crawl``)을 타야 하므로, 스레드 디스패치(``_start``)는 건너뛰고 이 헬퍼로
+    준비한 인스턴스에서 ``_crawl()``을 직접 호출한다.
+    """
+    gui = object.__new__(CrawlerGUI)
+    gui.page = _FakeCrawlPage()  # type: ignore[assignment]
+    gui._status_lock = threading.Lock()
+    gui._status_dirty = threading.Event()
+    gui._app_closing = threading.Event()
+    gui._status_msg = "대기 중"
+    gui._status_color = None
+    gui.status = _FakeText()  # type: ignore[assignment]
+    gui._stop = threading.Event()
+    gui.log_view = SimpleNamespace(controls=[], update=lambda: None)  # type: ignore[assignment]
+    gui.progress = SimpleNamespace(value=0, update=lambda: None)  # type: ignore[assignment]
+    gui.counts_text = SimpleNamespace(value="", update=lambda: None)  # type: ignore[assignment]
+    gui.open_btn = SimpleNamespace(disabled=True)  # type: ignore[assignment]
+    gui.start_btn = SimpleNamespace(disabled=False)  # type: ignore[assignment]
+    gui.stop_btn = SimpleNamespace(disabled=True)  # type: ignore[assignment]
+    gui.blog_field = SimpleNamespace(value="테스트블로그", disabled=False)  # type: ignore[assignment]
+    gui.out_field = SimpleNamespace(value=str(out_dir), disabled=False)  # type: ignore[assignment]
+    gui.browse_btn = SimpleNamespace(disabled=False)  # type: ignore[assignment]
+    gui.force_cb = SimpleNamespace(value=False, disabled=False)  # type: ignore[assignment]
+    gui.delay_field = SimpleNamespace(value="0")  # type: ignore[assignment]
+    gui.retries_field = SimpleNamespace(value="0")  # type: ignore[assignment]
+    gui.menu_field = SimpleNamespace(value="")  # type: ignore[assignment]
+    gui.cookie_field = SimpleNamespace(value="")  # type: ignore[assignment]
+    gui.loglevel_dd = SimpleNamespace(value="INFO")  # type: ignore[assignment]
+    gui.retry_cb = SimpleNamespace(value=True)  # type: ignore[assignment]
+    return gui
+
+
+class _GuiAllSkippedCrawler:
+    """이번 실행에서 새로 쓴 글이 하나도 없는(전부 ``SKIPPED_EXISTING``) 상황을 흉내낸다.
+
+    글 자체는 ``_crawl()`` 호출 전에 ``write_post``로 폴더에 미리 심어 둔다.
+    """
+
+    def __init__(self, posts: list[Post]) -> None:
+        self._posts = posts
+
+    def build_plan(self, on_collect: object = None) -> CrawlPlan:
+        return CrawlPlan(targets=[p.meta for p in self._posts], skipped_anniversary=0)
+
+    def run(self, plan: CrawlPlan):
+        for seq, meta in enumerate(plan.targets, start=1):
+            yield PostResult(seq, plan.total, meta, Outcome.SKIPPED_EXISTING)
+
+
+class _GuiEmptyCrawler:
+    """이번 실행에서 저장된 글이 하나도 없는 상황(대상도 없고 폴더도 빈)을 흉내낸다."""
+
+    def build_plan(self, on_collect: object = None) -> CrawlPlan:
+        return CrawlPlan(targets=[], skipped_anniversary=0)
+
+    def run(self, plan: CrawlPlan):
+        return iter(())
+
+
+def test_crawl_creates_merged_file_after_normal_completion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # covers: Test-18
+    monkeypatch.setattr(gui_mod, "setup_logging", lambda *a, **kw: None)
+    posts = [Post(meta=_gui_meta(i, f"글 {i}"), url=f"u{i}", body=f"본문{i}") for i in range(1, 4)]
+    crawler = _GuiScriptedCrawler(tmp_path, posts)
+    failures = FailureStore.load(tmp_path)
+    gui = _crawl_ready_gui(tmp_path)
+    monkeypatch.setattr(
+        gui, "_build_source", lambda target, options, out_dir: (_FakeSource(), crawler, failures)
+    )
+
+    gui._crawl()
+
+    merged = tmp_path / MERGED_FILENAME
+    assert merged.exists()
+    content = merged.read_text(encoding="utf-8")
+    for i in range(1, 4):
+        assert f"본문{i}" in content
+
+
+def test_crawl_creates_merged_file_from_partial_progress_after_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # covers: Test-19
+    monkeypatch.setattr(gui_mod, "setup_logging", lambda *a, **kw: None)
+    posts = [Post(meta=_gui_meta(i, f"글 {i}"), url=f"u{i}", body=f"본문{i}") for i in range(1, 6)]
+    gui = _crawl_ready_gui(tmp_path)
+    crawler = _GuiScriptedCrawler(tmp_path, posts, stop_after=2, stop_event=gui._stop)
+    failures = FailureStore.load(tmp_path)
+    monkeypatch.setattr(
+        gui, "_build_source", lambda target, options, out_dir: (_FakeSource(), crawler, failures)
+    )
+
+    gui._crawl()
+
+    # 실제 Crawler._process_one(crawler.py:177-179)처럼 중지 시점의 글도 파일은
+    # 이미 쓴 뒤 GUI 루프가 stop_event를 보고 결과(counts)만 버린다. 그 글은
+    # 디스크에 남으므로 D-2("출력 폴더에 저장된 모든 글")에 따라 합본에 들어가는
+    # 것이 올바른 동작이다 — GUI 카운터와 합본 건수가 1 차이 나는 것은 결함이
+    # 아니라 기존 GUI 동작이다. 그래서 고정된 범위 대신 디스크의 실제 상태와
+    # 합본 내용을 대조한다.
+    saved_seqs = {int(p.name[:4]) for p in tmp_path.glob("[0-9]*.txt")}
+    assert saved_seqs == {1, 2, 3}, "중지 시점에 이미 쓰인 글까지 디스크에 남아 있어야 한다"
+
+    merged = (tmp_path / MERGED_FILENAME).read_text(encoding="utf-8")
+    for i in saved_seqs:
+        assert f"본문{i}" in merged, f"디스크에 저장된 {i}번째 글은 합본에 있어야 한다"
+    for i in (4, 5):
+        assert f"본문{i}" not in merged, f"저장되지 않은 {i}번째 글이 합본에 들어가면 안 된다"
+
+
+def test_crawl_updates_merged_file_when_this_run_writes_nothing_new(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # covers: Test-7 / Test-8 (D-2) 배선 레벨 — 두 번째 증분 실행이 전부
+    # SKIPPED_EXISTING이어도, 폴더에 이미 저장된 글로 합본이 생성·갱신돼야 한다.
+    monkeypatch.setattr(gui_mod, "setup_logging", lambda *a, **kw: None)
+    posts = [Post(meta=_gui_meta(i, f"글 {i}"), url=f"u{i}", body=f"본문{i}") for i in (1, 2, 3)]
+    for seq, post in enumerate(posts, start=1):
+        write_post(tmp_path, seq, post)  # 이미 저장돼 있던 글을 미리 심어 둔다.
+    crawler = _GuiAllSkippedCrawler(posts)
+    failures = FailureStore.load(tmp_path)
+    gui = _crawl_ready_gui(tmp_path)
+    monkeypatch.setattr(
+        gui, "_build_source", lambda target, options, out_dir: (_FakeSource(), crawler, failures)
+    )
+
+    gui._crawl()
+
+    merged = tmp_path / MERGED_FILENAME
+    assert merged.exists(), "새로 쓴 글이 0건이어도 폴더에 저장된 글로 합본이 만들어져야 한다"
+    content = merged.read_text(encoding="utf-8")
+    for i in (1, 2, 3):
+        assert f"본문{i}" in content
+
+
+def test_crawl_completion_status_mentions_the_merged_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # covers: Test-20 (GUI)
+    monkeypatch.setattr(gui_mod, "setup_logging", lambda *a, **kw: None)
+    posts = [Post(meta=_gui_meta(1, "글 하나"), url="u1", body="본문1")]
+    crawler = _GuiScriptedCrawler(tmp_path, posts)
+    failures = FailureStore.load(tmp_path)
+    gui = _crawl_ready_gui(tmp_path)
+    monkeypatch.setattr(
+        gui, "_build_source", lambda target, options, out_dir: (_FakeSource(), crawler, failures)
+    )
+
+    gui._crawl()
+    gui._flush_status()  # 렌더 틱 없이 예약된 상태를 즉시 반영한다.
+
+    assert MERGED_FILENAME in gui.status.value, (
+        "완료 상태 표시에서 합본 위치를 확인할 수 있어야 한다"
+    )
+
+
+def test_crawl_completion_status_omits_the_merged_file_when_nothing_was_saved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # covers: Test-20 (GUI, 부정 케이스) — D-9: 저장된 글이 0건이면 합본을 만들지
+    # 않는다. 파일명 상수의 부분 문자열만 확인하는 구현은 합본 생성 여부와 무관하게
+    # 안내를 찍어 이 케이스를 놓친다.
+    monkeypatch.setattr(gui_mod, "setup_logging", lambda *a, **kw: None)
+    crawler = _GuiEmptyCrawler()
+    failures = FailureStore.load(tmp_path)
+    gui = _crawl_ready_gui(tmp_path)
+    monkeypatch.setattr(
+        gui, "_build_source", lambda target, options, out_dir: (_FakeSource(), crawler, failures)
+    )
+
+    gui._crawl()
+    gui._flush_status()  # 렌더 틱 없이 예약된 상태를 즉시 반영한다.
+
+    assert not (tmp_path / MERGED_FILENAME).exists()
+    assert MERGED_FILENAME not in gui.status.value, "합본이 없는데 합본 위치를 안내하면 안 된다"
+
+
+def test_crawl_restores_the_ui_when_merge_write_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # covers: Test-22 — D-11(R3 리뷰 H-1). ``_crawl()``은 ``page.run_thread``
+    # (gui.py:620)로 도는 백그라운드 스레드다. write_merged가 예외를 던지면
+    # ``self._finish(...)``에 도달하지 못해 ``_set_running(False)``가 실행되지
+    # 않고, 시작 버튼이 비활성 상태로 앱을 재시작할 때까지 고착된다. 예외를
+    # 삼키기만 하고 버튼·상태를 복원하지 않는 구현도 통과하지 못하도록, 버튼
+    # 상태와 상태 문구를 직접 단언한다.
+    monkeypatch.setattr(gui_mod, "setup_logging", lambda *a, **kw: None)
+    posts = [Post(meta=_gui_meta(i, f"글 {i}"), url=f"u{i}", body=f"본문{i}") for i in (1, 2)]
+    crawler = _GuiScriptedCrawler(tmp_path, posts)
+    failures = FailureStore.load(tmp_path)
+    gui = _crawl_ready_gui(tmp_path)
+    monkeypatch.setattr(
+        gui, "_build_source", lambda target, options, out_dir: (_FakeSource(), crawler, failures)
+    )
+
+    def _boom(out_dir: Path) -> Path | None:
+        raise OSError("디스크 가득 참")
+
+    monkeypatch.setattr(gui_mod, "write_merged", _boom)
+
+    # "예외가 안 난다"만 확인하면 부족하다 — 예외를 조용히 삼키기만 해도 이
+    # 형태로는 통과해버린다. 그래서 버튼·상태 단언을 반드시 뒤따르게 한다.
+    raised: list[BaseException] = []
+    try:
+        gui._crawl()
+    except Exception as exc:  # pragma: no cover - RED 상태에서만 걸린다
+        raised.append(exc)
+
+    assert not raised, f"_crawl()이 예외를 밖으로 던지면 안 된다: {raised!r}"
+    # _set_running(False)에 도달했는지 — 시작 버튼 재활성화·중지 버튼 비활성화.
+    assert gui.start_btn.disabled is False, "합본 실패로 시작 버튼이 고착되면 안 된다"
+    assert gui.stop_btn.disabled is True, "합본 실패로 중지 버튼이 고착되면 안 된다"
+    gui._flush_status()  # 렌더 틱 없이 예약된 상태를 즉시 반영한다.
+    assert "합본" in gui.status.value, "상태 문구가 합본 실패를 알려야 한다"
+    # 이미 저장된 개별 글 파일은 그대로 남아 있다(데이터 손실 없음).
+    assert list(tmp_path.glob("0001_*.txt")), "합본이 실패해도 개별 글 파일은 남아 있어야 한다"
+    assert list(tmp_path.glob("0002_*.txt")), "합본이 실패해도 개별 글 파일은 남아 있어야 한다"
