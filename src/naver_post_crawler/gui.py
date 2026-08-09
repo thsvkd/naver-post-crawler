@@ -35,7 +35,7 @@ from .cookie import (
     parse_cookie_file,
     save_cookie,
 )
-from .cookie_login import is_helper_mode, login_and_capture, run_helper
+from .cookie_login import exit_process, is_helper_mode, login_and_capture, run_helper
 from .crawler import Crawler, Outcome
 from .errors import (
     CrawlerError,
@@ -898,9 +898,27 @@ def main() -> None:
     대신 로그인 웹뷰 헬퍼를 띄운다. 개발 실행·배포본 모두 이 진입점을 통과하므로 여기서
     한 번에 분기한다. 판정은 ``sys.argv``가 아니라 환경변수로 한다 — 배포본의 Flutter
     러너가 인자를 보면 파이썬을 아예 실행하지 않기 때문이다(cookie_login 모듈 참고).
+
+    헬퍼는 일이 끝나면 :func:`~naver_post_crawler.cookie_login.exit_process`로 **프로세스째**
+    끝낸다. ``SystemExit``으로 끝내면 배포본에서는 파이썬 스레드만 죽고 러너가 프로세스를
+    붙잡고 있어, 자식의 종료를 기다리는 부모가 상한까지 매달린다(그 모듈 참고).
     """
     if is_helper_mode():
-        raise SystemExit(run_helper())
+        # 무슨 일이 있어도 종료까지 간다. ``finally``인 이유: ``except Exception``만 두면
+        # ``BaseException``(``SystemExit``·``KeyboardInterrupt``)이 그대로 빠져나가
+        # ``exit_process``에 도달하지 못한다. 그러면 파이썬 스레드만 죽고 러너가 프로세스를
+        # 붙잡아, 고치려던 5분 30초 정지가 그대로 돌아온다.
+        #
+        # 기본값 1은 "쓸 만한 결과를 못 남겼다"는 뜻이다. 수거에 성공한 뒤 정리 단계에서만
+        # 터진 경우는 run_helper가 스스로 0을 돌려준다 — 여기서 1로 끝내면 부모가 이미
+        # 기록된 쿠키를 returncode 때문에 버린다(cookie_login.parse_helper_output).
+        code = 1
+        try:
+            code = run_helper()
+        except Exception:
+            logger.exception("로그인 헬퍼가 실패했습니다")
+        finally:
+            exit_process(code)
     # 평문 쿠키 이관은 CrawlerGUI.__init__에서 한다 — 결과를 사용자에게 보여줘야 하므로
     # 화면을 만들 수 있는 곳이어야 한다. 헬퍼 모드는 위에서 이미 갈라져 나가므로 로그인
     # 창을 띄우는 자식 프로세스가 이관을 중복 실행하지 않는다.

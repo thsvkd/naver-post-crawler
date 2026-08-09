@@ -12,9 +12,11 @@ Dart 진입점은 **명령행 인자가 하나라도 있으면 개발자 모드*
 from __future__ import annotations
 
 import json
+import logging
 import subprocess
 import sys
 import threading
+from collections.abc import Callable
 from http.cookies import SimpleCookie
 from pathlib import Path
 from types import SimpleNamespace
@@ -239,6 +241,30 @@ def test_helper_env_carries_mode_and_result_path(
     assert env["NPC_TEST_SENTINEL"] == "keep-me"
 
 
+def test_helper_env_drops_the_parent_runner_variables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # covers: helper-exit/Test-8
+    # 헬퍼는 앱 실행 파일을 다시 띄우므로 자식도 자기 Flutter 러너를 갖는다. 부모의
+    # FLET_* 실행시 변수(서버 포트·콜백 소켓 등)를 물려주면 자식 러너가 그 값을 그대로
+    # 재사용해 **부모의 Flet 서버 소켓을 공유**한다. 그러면 헬퍼가 끝나는 순간 부모 앱까지
+    # 함께 종료된다(실측: 로그인 창을 닫자 부모 pid까지 사라짐). 자식 러너는 이 값들을
+    # 스스로 세우므로 물려주지 않는 것이 옳다.
+    monkeypatch.setenv("FLET_SERVER_PORT", "13650")
+    monkeypatch.setenv("FLET_PYTHON_CALLBACK_SOCKET_ADDR", "127.0.0.1:13651")
+    monkeypatch.setenv("FLET_APP_CONSOLE", r"C:\console.log")
+    monkeypatch.setenv("FLET_APP_STORAGE_DATA", str(tmp_path / "storage"))
+    monkeypatch.setenv("NPC_TEST_SENTINEL", "keep-me")
+
+    env = cookie_login_mod.helper_env(tmp_path / "cookies.json")
+
+    leaked = sorted(k for k in env if k.startswith("FLET_"))
+    assert leaked == [], f"부모 러너 변수를 물려주면 안 된다: {leaked}"
+    # 러너와 무관한 환경은 그대로 남아야 한다 — 통째로 비우면 헬퍼가 아예 못 뜬다.
+    assert env["NPC_TEST_SENTINEL"] == "keep-me"
+    assert env[_const(_HELPER_ENV)] == _const(_HELPER_MODE)
+
+
 def test_is_helper_mode_reads_env_not_argv(monkeypatch: pytest.MonkeyPatch) -> None:
     # covers: Test-29
     helper_env_name = _const(_HELPER_ENV)
@@ -433,3 +459,317 @@ def test_run_helper_writes_through_the_non_raising_wrapper(
 
     assert used == ["captured"], "run_helper는 예외를 삼키는 래퍼를 거쳐 기록해야 한다"
     assert window.destroyed
+
+
+# -- 헬퍼 프로세스 종료 / 러너 빈 창 (helper-exit) -------------------------------------
+# docs/handoff-login-helper-exit.md §4 번호다.
+#
+# 배포본 헬퍼는 앱 실행 파일 자신을 재실행하므로(_helper_command), 파이썬이 헬퍼로
+# 갈라지기 전에 Flutter 러너가 자기 창을 먼저 띄우고 그 러너가 프로세스의 주인이 된다.
+# 그래서 (1) 인터프리터만 끝내는 SystemExit으로는 프로세스가 죽지 않고, (2) 아무것도
+# 그려지지 않는 흰 창이 로그인 창 옆에 남는다.
+
+
+class _Signal:
+    """``events.loaded += handler``를 받아 두는 최소 대역."""
+
+    def __init__(self) -> None:
+        self.handlers: list[object] = []
+
+    def __iadd__(self, handler: object) -> _Signal:
+        self.handlers.append(handler)
+        return self
+
+
+class _CapturingWindow:
+    """수거가 **성립하는** 웹뷰 창 대역.
+
+    수거가 성립하지 않는 대역을 쓰면 ``run_helper``가 띄운 ``poll``·``timeout`` 데몬 스레드가
+    ``done``을 기다리며 테스트가 끝난 뒤에도 살아남는다. 그 스레드는 5분 뒤 모듈 전역
+    ``_write_result_safely``를 부르는데, 그 시각에 다른 테스트가 그것을 자기 기록기로
+    monkeypatch해 두었으면 엉뚱한 테스트가 간헐적으로 깨진다.
+    """
+
+    def __init__(self) -> None:
+        self.events = SimpleNamespace(loaded=_Signal())
+        self.destroyed = threading.Event()
+
+    def get_cookies(self) -> list[SimpleCookie]:
+        return [_simple_cookie("NID_AUT", "a", ".naver.com")]
+
+    def destroy(self) -> None:
+        self.destroyed.set()
+
+
+def _webview_stub(window: _CapturingWindow, on_start: Callable[[], None]) -> SimpleNamespace:
+    """``webview`` 모듈 대역. ``start``는 실제처럼 수거가 끝날 때까지 블록한다."""
+
+    def fake_start(**_kwargs: object) -> None:
+        on_start()
+        for handler in window.events.loaded.handlers:
+            handler()
+        assert window.destroyed.wait(5.0), "수거 경로가 끝나지 않았다"
+
+    return SimpleNamespace(create_window=lambda *a, **kw: window, start=fake_start)
+
+
+class _RecordingStream:
+    """``flush`` 호출을 기록하는 표준 스트림 대역.
+
+    ``write``도 갖춘다. ``sys.stdout``/``sys.stderr``는 프로세스 전역이라, 이 테스트가 도는
+    동안 다른 코드(경고, 핸들러가 없을 때의 ``logging.lastResort``)가 여기에 쓸 수 있다.
+    ``write``가 없으면 그 쓰기가 ``AttributeError``로 터져, 실제로 쓴 쪽이 아니라 이 테스트가
+    설명 없이 실패한 것처럼 보인다.
+    """
+
+    def __init__(self, name: str, flushed: list[str]) -> None:
+        self.name = name
+        self.flushed = flushed
+
+    def write(self, text: str) -> int:
+        return len(text)
+
+    def flush(self) -> None:
+        self.flushed.append(self.name)
+
+
+def test_exit_process_kills_the_process_not_just_the_interpreter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # covers: helper-exit/Test-3
+    # sys.exit(=SystemExit)은 임베드된 인터프리터만 끝낸다. 러너의 메인 스레드는 메시지
+    # 루프를 계속 돌리므로 프로세스는 살아 있고, 자식의 종료를 기다리는 부모는 상한까지
+    # 매달린다. 프로세스 자체를 끝내는 os._exit여야 한다.
+    calls: list[int] = []
+    monkeypatch.setattr(cookie_login_mod.os, "_exit", lambda code: calls.append(code))
+    monkeypatch.setattr(
+        cookie_login_mod.sys, "exit", lambda *_a: pytest.fail("sys.exit으로는 프로세스가 안 죽는다")
+    )
+
+    flushed: list[str] = []
+    monkeypatch.setattr(cookie_login_mod.sys, "stdout", _RecordingStream("stdout", flushed))
+    monkeypatch.setattr(cookie_login_mod.sys, "stderr", _RecordingStream("stderr", flushed))
+
+    cookie_login_mod.exit_process(3)
+
+    assert calls == [3], "종료 코드를 그대로 os._exit에 넘겨야 한다"
+    # os._exit는 버퍼를 비우지 않고 즉시 끝낸다 — 먼저 내보내지 않으면 헬퍼가 남긴 진단
+    # 출력이 통째로 사라져 실패 원인을 사후에 알 수 없다.
+    assert set(flushed) == {"stdout", "stderr"}, "종료 전에 표준 출력을 비워야 한다"
+
+
+def test_hide_host_windows_only_touches_our_runner_window() -> None:
+    # covers: helper-exit/Test-4
+    # 소유 프로세스와 창 클래스를 **둘 다** 봐야 한다. 사용자가 앱 본체를 따로 띄워 두었으면
+    # 그 창도 같은 클래스라, pid를 안 보면 헬퍼가 부모 GUI 창을 숨겨 버린다.
+    windows = [
+        (101, 7, "FLUTTER_RUNNER_WIN32_WINDOW"),  # 우리 러너 창 — 숨긴다
+        (102, 7, "WindowsForms10.Window.8"),  # 우리 로그인 웹뷰 창 — 남긴다
+        (103, 9, "FLUTTER_RUNNER_WIN32_WINDOW"),  # 따로 띄운 앱 본체 — 남긴다
+        (104, 7, "IME"),  # 부속 창 — 남긴다
+    ]
+    hidden: list[int] = []
+
+    count = cookie_login_mod.hide_host_windows(windows, pid=7, hide=hidden.append)
+
+    assert hidden == [101]
+    assert count == 1
+
+
+def test_run_helper_hides_the_runner_window_before_the_webview_opens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # covers: helper-exit/Test-5
+    # 순서가 계약이다. webview.start() 뒤로 밀리면 그 호출이 창이 닫힐 때까지 블록하므로
+    # 로그인 내내 빈 창이 그대로 보인다.
+    monkeypatch.setenv(_const(_HELPER_RESULT_ENV), str(tmp_path / "cookies.json"))
+    order: list[str] = []
+    monkeypatch.setattr(cookie_login_mod, "hide_helper_host_window", lambda: order.append("hide"))
+    window = _CapturingWindow()
+    monkeypatch.setitem(
+        sys.modules, "webview", _webview_stub(window, lambda: order.append("start"))
+    )
+
+    assert cookie_login_mod.run_helper() == 0
+
+    assert order == ["hide", "start"], "빈 창은 웹뷰를 띄우기 전에 숨겨야 한다"
+
+
+def test_run_helper_survives_a_failed_hide(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # covers: helper-exit/Test-6
+    # 창 숨김은 표시상의 개선일 뿐이다. 여기서 실패가 새어 나가면 고치려던 것보다 나쁜
+    # 결과(로그인 자체가 못 뜬다)가 된다.
+    #
+    # 플랫폼·배포본 가드를 **통과시켜 놓아야** 실패 경로가 실제로 돌아간다. 그러지 않으면
+    # 테스트를 돌리는 개발 머신(win32 아님)에서 가드가 먼저 return해, 예외를 삼키는 코드를
+    # 통째로 지워도 통과하는 무의미한 테스트가 된다(뮤테이션으로 확인).
+    monkeypatch.setattr(cookie_login_mod.sys, "platform", "win32")
+    monkeypatch.setenv(_const("HELPER_BUNDLED_ENV"), "1")
+    monkeypatch.setenv(_const(_HELPER_RESULT_ENV), str(tmp_path / "cookies.json"))
+    started: list[str] = []
+    attempted: list[str] = []
+
+    def boom() -> None:
+        attempted.append("hide")
+        raise OSError("user32를 못 불렀다")
+
+    monkeypatch.setattr(cookie_login_mod, "_hide_runner_windows", boom)
+    window = _CapturingWindow()
+    monkeypatch.setitem(
+        sys.modules, "webview", _webview_stub(window, lambda: started.append("start"))
+    )
+
+    assert cookie_login_mod.run_helper() == 0
+    assert attempted == ["hide"], "가드를 통과했으니 숨김을 실제로 시도해야 한다"
+    assert started == ["start"], "창을 못 숨겨도 로그인 창은 떠야 한다"
+
+
+def test_hide_helper_host_window_is_a_noop_off_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    # covers: helper-exit/Test-7
+    # 빈 창은 Windows 러너에서 실측한 것이고, 창을 찾는 방법도 win32 API다. 다른 플랫폼에서
+    # 그 경로를 타면 그냥 깨진다 — 배포본 판정과 플랫폼 판정을 둘 다 통과해야만 시도한다.
+    bundled = _const("HELPER_BUNDLED_ENV")
+    calls: list[str] = []
+    monkeypatch.setattr(cookie_login_mod, "_hide_runner_windows", lambda: calls.append("hide"))
+
+    monkeypatch.setattr(cookie_login_mod.sys, "platform", "darwin")
+    monkeypatch.setenv(bundled, "1")
+    cookie_login_mod.hide_helper_host_window()
+    assert calls == [], "win32가 아니면 창을 찾지 않는다"
+
+    monkeypatch.setattr(cookie_login_mod.sys, "platform", "win32")
+    monkeypatch.delenv(bundled, raising=False)
+    cookie_login_mod.hide_helper_host_window()
+    assert calls == [], "개발 실행에는 러너 창 자체가 없다"
+
+    monkeypatch.setenv(bundled, "1")
+    cookie_login_mod.hide_helper_host_window()
+    assert calls == ["hide"], "배포본 + win32에서만 숨긴다"
+
+
+def test_hide_guard_does_not_read_the_stripped_flet_variable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # covers: helper-exit/Test-9
+    # 배포본 판정을 flet 변수로 하면 안 된다. helper_env가 FLET_ 접두사를 통째로 지우고
+    # 넘기므로, 자식은 자기 러너가 그 값을 파이썬 시작 전에 다시 세워 줄 때만 배포본으로
+    # 보인다 — flet 버전·플랫폼에 달린 일이라 근거로 쓸 수 없다.
+    calls: list[str] = []
+    monkeypatch.setattr(cookie_login_mod, "_hide_runner_windows", lambda: calls.append("hide"))
+    monkeypatch.setattr(cookie_login_mod.sys, "platform", "win32")
+    monkeypatch.delenv(_const("HELPER_BUNDLED_ENV"), raising=False)
+    monkeypatch.setenv("FLET_APP_STORAGE_DATA", "C:\\storage")
+
+    cookie_login_mod.hide_helper_host_window()
+
+    assert calls == [], "flet 변수만 서 있는 것으로는 숨기지 않는다"
+
+
+def test_helper_env_tells_the_child_it_was_launched_from_a_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # covers: helper-exit/Test-9
+    bundled = _const("HELPER_BUNDLED_ENV")
+
+    monkeypatch.setenv("FLET_APP_STORAGE_DATA", str(tmp_path / "storage"))
+    assert cookie_login_mod.helper_env(tmp_path / "cookies.json")[bundled] == "1"
+
+    # 개발 실행에서는 값이 남으면 안 된다 — 자식이 러너 창을 찾으러 가 헛돌게 된다.
+    monkeypatch.delenv("FLET_APP_STORAGE_DATA", raising=False)
+    monkeypatch.setenv(bundled, "1")  # 부모 환경에 남아 있어도
+    assert bundled not in cookie_login_mod.helper_env(tmp_path / "cookies.json")
+
+
+def test_run_helper_keeps_a_captured_result_when_teardown_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # covers: helper-exit/Test-10
+    # 수거가 끝난 뒤 정리 단계에서만 터진 것은 성공이다. 여기서 예외를 올려 보내면 호출자가
+    # 0이 아닌 코드로 끝내고, 부모는 returncode만 보고 이미 기록된 쿠키를 버린다.
+    result_path = tmp_path / "cookies.json"
+    monkeypatch.setenv(_const(_HELPER_RESULT_ENV), str(result_path))
+    window = _CapturingWindow()
+
+    def fake_start(**_kwargs: object) -> None:
+        for handler in window.events.loaded.handlers:
+            handler()
+        assert window.destroyed.wait(5.0), "수거 경로가 끝나지 않았다"
+        raise RuntimeError("웹뷰 정리 중 터졌다")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "webview",
+        SimpleNamespace(create_window=lambda *a, **kw: window, start=fake_start),
+    )
+
+    assert cookie_login_mod.run_helper() == 0, "수거에 성공했으면 0으로 끝나야 한다"
+    assert "NID_AUT" in result_path.read_text(encoding="utf-8")
+
+
+def test_run_helper_reports_a_failure_that_happened_before_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # covers: helper-exit/Test-10
+    # 반대쪽 경계: 아무것도 수거하지 못한 채 터졌으면 그 실패는 그대로 드러나야 한다.
+    # 그래야 호출자가 0이 아닌 코드로 끝내고 부모가 즉시 실패로 처리한다.
+    monkeypatch.setenv(_const(_HELPER_RESULT_ENV), str(tmp_path / "cookies.json"))
+
+    def boom(**_kwargs: object) -> None:
+        raise RuntimeError("웹뷰 백엔드를 못 띄웠다")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "webview",
+        SimpleNamespace(create_window=lambda *a, **kw: _CapturingWindow(), start=boom),
+    )
+
+    with pytest.raises(RuntimeError):
+        cookie_login_mod.run_helper()
+
+
+def test_login_and_capture_logs_the_child_stderr_on_failure(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # covers: helper-exit/Test-11
+    # 부모는 자식의 출력을 받아 두고도 쓰지 않았다. 그래서 "그냥 로그인이 안 된다"만 남고
+    # 원인은 어디에도 없었다. 실패했을 때는 자식의 stderr를 로그로 옮겨야 한다.
+    #
+    # stdout은 옮기면 안 된다 — 번들 러너가 기동할 때 환경변수 전체를 stdout에 찍으므로
+    # 사용자 환경의 토큰까지 로그에 복사된다.
+    def fake_runner(_cmd: list[str], **_kwargs: object) -> object:
+        return SimpleNamespace(
+            returncode=1,
+            stdout="env_var: GITHUB_TOKEN=super-secret",
+            stderr="Traceback (most recent call last):\nRuntimeError: 웹뷰 백엔드 없음",
+        )
+
+    with caplog.at_level(logging.WARNING, logger=cookie_login_mod.logger.name):
+        assert login_and_capture(runner=fake_runner) is None
+
+    logged = caplog.text
+    assert "RuntimeError: 웹뷰 백엔드 없음" in logged, "자식 stderr가 로그에 남아야 한다"
+    assert "super-secret" not in logged, "stdout(환경변수 덤프)은 옮기면 안 된다"
+
+
+def test_login_and_capture_does_not_log_stderr_on_success(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # covers: helper-exit/Test-11
+    # 성공 경로에서는 아무것도 경고로 남기지 않는다(러너는 정상 실행에서도 stderr에 잡음을
+    # 낸다 — 그것을 매번 경고로 올리면 진짜 실패가 묻힌다).
+    def fake_runner(_cmd: list[str], **kwargs: object) -> object:
+        _helper_result_path(kwargs).write_text(
+            json.dumps(
+                {
+                    "status": "captured",
+                    "cookies": [{"name": "NID_AUT", "value": "a", "domain": ".naver.com"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return SimpleNamespace(returncode=0, stdout="", stderr="EGL 경고 같은 잡음")
+
+    with caplog.at_level(logging.WARNING, logger=cookie_login_mod.logger.name):
+        assert login_and_capture(runner=fake_runner) == "NID_AUT=a"
+
+    assert "잡음" not in caplog.text

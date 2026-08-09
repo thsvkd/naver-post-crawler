@@ -384,18 +384,91 @@ def test_cookie_login_ignores_reentrant_click_while_busy(
 # 없으므로(flet 러너의 '인자 있으면 개발자 모드' 분기) 환경변수만 보고 갈라져야 한다.
 
 
+class _Exited(BaseException):
+    """``exit_process`` 대역이 던지는 신호 — 진짜 종료처럼 뒤 코드를 실행시키지 않는다.
+
+    ``BaseException``을 상속하는 이유: ``main()``이 헬퍼 실패를 삼키려고 ``Exception``을
+    잡는데, 그 안에 걸리면 "종료했다"는 사실이 테스트에서 흐려진다.
+    """
+
+
+def _record_exit(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """``gui.exit_process``를 기록 대역으로 바꾸고 그 호출 인자 목록을 돌려준다."""
+    codes: list[int] = []
+
+    def fake_exit(code: int) -> None:
+        codes.append(code)
+        raise _Exited
+
+    assert hasattr(gui_mod, "exit_process"), (
+        "gui가 exit_process를 써야 한다 — SystemExit은 임베드된 인터프리터만 끝낸다"
+    )
+    monkeypatch.setattr(gui_mod, "exit_process", fake_exit)
+    return codes
+
+
 def test_main_enters_helper_when_env_is_set(monkeypatch: pytest.MonkeyPatch) -> None:
-    # covers: Test-29
+    # covers: Test-29, helper-exit/Test-1
+    # 헬퍼는 GUI 대신 로그인 웹뷰를 돌리고, 끝나면 **프로세스째** 종료해야 한다.
+    # SystemExit으로 끝내면 배포본에서는 파이썬 스레드만 죽고 Flutter 러너가 살아남아,
+    # 자식의 종료를 기다리는 부모가 상한(약 5분 30초)까지 매달린다.
     monkeypatch.setenv(_helper_const("HELPER_ENV"), _helper_const("HELPER_MODE"))
     monkeypatch.setattr(gui_mod, "run_helper", lambda *_a, **_kw: 7)
     monkeypatch.setattr(
         gui_mod.ft, "run", lambda *_a, **_kw: pytest.fail("헬퍼 모드에서 GUI를 띄우면 안 된다")
     )
+    codes = _record_exit(monkeypatch)
 
-    with pytest.raises(SystemExit) as excinfo:
+    with pytest.raises(_Exited):
         gui_mod.main()
 
-    assert excinfo.value.code == 7
+    assert codes == [7], "run_helper의 반환값을 그대로 프로세스 종료 코드로 넘겨야 한다"
+
+
+def test_main_exits_the_process_even_when_the_helper_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # covers: helper-exit/Test-2
+    # 웹뷰 백엔드를 못 띄우는 등으로 run_helper가 예외를 던지면, 예전 코드에서는 파이썬
+    # 스레드만 죽고 러너 프로세스가 남았다. 사용자에게는 아무 설명 없는 흰 창과 5분 30초
+    # 정지로 보인다. 어떤 실패든 부모가 즉시 알 수 있게 0이 아닌 코드로 끝내야 한다.
+    monkeypatch.setenv(_helper_const("HELPER_ENV"), _helper_const("HELPER_MODE"))
+
+    def boom(*_a: object, **_kw: object) -> int:
+        raise RuntimeError("웹뷰 백엔드를 찾지 못했다")
+
+    monkeypatch.setattr(gui_mod, "run_helper", boom)
+    monkeypatch.setattr(
+        gui_mod.ft, "run", lambda *_a, **_kw: pytest.fail("헬퍼 모드에서 GUI를 띄우면 안 된다")
+    )
+    codes = _record_exit(monkeypatch)
+
+    with pytest.raises(_Exited):
+        gui_mod.main()
+
+    assert codes and codes[0] != 0, "헬퍼가 실패했으면 0이 아닌 코드로 프로세스를 끝내야 한다"
+
+
+def test_main_exits_the_process_on_a_base_exception(monkeypatch: pytest.MonkeyPatch) -> None:
+    # covers: helper-exit/Test-2
+    # `except Exception`만으로는 부족하다. BaseException(SystemExit·KeyboardInterrupt)이
+    # 그대로 빠져나가면 exit_process에 도달하지 못하고, 파이썬 스레드만 죽은 채 러너가
+    # 프로세스를 붙잡아 부모가 상한까지 매달린다 — 고치려던 정지가 그대로 돌아온다.
+    monkeypatch.setenv(_helper_const("HELPER_ENV"), _helper_const("HELPER_MODE"))
+
+    def interrupted(*_a: object, **_kw: object) -> int:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(gui_mod, "run_helper", interrupted)
+    monkeypatch.setattr(
+        gui_mod.ft, "run", lambda *_a, **_kw: pytest.fail("헬퍼 모드에서 GUI를 띄우면 안 된다")
+    )
+    codes = _record_exit(monkeypatch)
+
+    with pytest.raises(_Exited):
+        gui_mod.main()
+
+    assert codes and codes[0] != 0, "BaseException이 나도 프로세스는 끝내야 한다"
 
 
 def test_main_ignores_legacy_flag_in_argv(monkeypatch: pytest.MonkeyPatch) -> None:
