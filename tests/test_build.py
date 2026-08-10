@@ -666,3 +666,49 @@ def test_redist_version_is_compared_numerically(tmp_path: Path) -> None:
 def test_missing_redist_base_returns_none(tmp_path: Path) -> None:
     """못 찾으면 None을 돌려 기존 동작(진짜 WINDIR)으로 떨어진다 — 죽지 않는다."""
     assert build.find_msvc_redist_crt_dir(tmp_path / "없는경로") is None
+
+
+# -- 유출 가드 ----------------------------------------------------------------
+# 지금 이 저장소를 지키는 것은 pyproject.toml의 [tool.flet.app] path = "src" 한 줄뿐이다.
+# flet build는 그 경로를 통째로 복사하므로, path가 빠지거나 넓어지는 순간 .env·.git이
+# 그대로 배포된다. 자매 저장소(pudufu-recorder)에서 실제로 그렇게 되어 공개 릴리스에
+# 계정 정보가 평문으로 나갔다. 그 사고가 여기서 반복되지 않게 잠근다.
+
+
+def test_verify_no_secrets_passes_clean_bundle(tmp_path: Path) -> None:
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "main.pyc").write_bytes(b"\x00")
+
+    build.verify_no_secrets(tmp_path)  # 예외가 나지 않아야 한다
+
+
+@pytest.mark.parametrize("name", [".env", ".git", ".venv"])
+def test_verify_no_secrets_blocks_forbidden_entries(tmp_path: Path, name: str) -> None:
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / name).write_text("secret")
+
+    with pytest.raises(SystemExit):
+        build.verify_no_secrets(tmp_path)
+
+
+def test_verify_no_secrets_blocks_nested_env(tmp_path: Path) -> None:
+    """중첩된 산출물 안의 .env도 잡아야 한다.
+
+    사고가 난 저장소에서는 이전 빌드의 dist/가 통째로 복사되어 앱 안에 앱이 중첩됐고,
+    .env가 두 벌 들어갔다. 최상위만 보는 검사는 그 두 번째를 놓친다.
+    """
+    deep = tmp_path / "app" / "dist" / "inner.app" / "Resources" / "app"
+    deep.mkdir(parents=True)
+    (deep / ".env").write_text("SECRET=1")
+
+    with pytest.raises(SystemExit):
+        build.verify_no_secrets(tmp_path)
+
+
+def test_verify_no_secrets_blocks_directory_form(tmp_path: Path) -> None:
+    # .git은 파일이 아니라 디렉터리로 들어온다.
+    (tmp_path / "app" / ".git" / "objects").mkdir(parents=True)
+    (tmp_path / "app" / ".git" / "config").write_text("x")
+
+    with pytest.raises(SystemExit):
+        build.verify_no_secrets(tmp_path)

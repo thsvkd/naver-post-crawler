@@ -87,3 +87,7 @@ addopts = "-q"
 # naver_post_crawler.py를 찾다 실패한다. 앱 루트의 main.py 셔임을 진입점으로 둔다.
 module = "main"
 path = "src"
+# path가 src/로 좁혀져 있어 지금은 저장소 루트의 .env·.git이 복사 대상이 아니다. 그래도
+# 적어 두는 이유는 이 목록이 path와 **독립적인 두 번째 방어선**이기 때문이다 — path가
+# 바뀌거나 src/ 안에 .env를 두는 순간 그 한 줄만으로는 막지 못한다.
+exclude = [".env", ".git", ".venv", "__pycache__", "dist", "build"]

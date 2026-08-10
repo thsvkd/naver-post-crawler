@@ -585,6 +585,38 @@ def verify_artifact(dst: Path, target: str) -> None:
     info(f"완료(앱 번들): {apps[0]}")
 
 
+# 배포 번들에 절대 들어가면 안 되는 항목.
+#
+# 지금 이 저장소를 지키는 것은 pyproject.toml의 ``[tool.flet.app] path = "src"`` 한 줄이다.
+# flet build는 그 경로를 앱 루트로 삼아 **통째로** 복사하므로, path가 빠지거나 저장소
+# 루트를 가리키게 되는 순간 .env·.git·.venv가 그대로 사용자에게 배포된다. 자매 저장소
+# (pudufu-recorder)에서 실제로 그렇게 되어 공개 릴리스에 계정 정보가 평문으로 나갔다.
+# 설정 한 줄에 기대지 않고 산출물을 직접 뒤진다.
+_FORBIDDEN_IN_BUNDLE = (".env", ".git", ".venv")
+
+
+def verify_no_secrets(dst: Path) -> None:
+    """배포 번들에 비밀·개발 전용 항목이 섞였는지 확인한다(있으면 중단).
+
+    서명·패키징 **전에** 부른다. 패키징을 마친 뒤에 잡으면 이미 업로드 가능한 산출물이
+    디스크에 남아, 실수로 그걸 올릴 여지가 생긴다.
+    """
+    found: list[Path] = []
+    for root, dirs, files in os.walk(dst):
+        found += [Path(root) / name for name in (*dirs, *files) if name in _FORBIDDEN_IN_BUNDLE]
+        # 걸린 디렉터리 내부까지 훑을 이유는 없다(.git/.venv는 항목이 수만 개다).
+        dirs[:] = [d for d in dirs if d not in _FORBIDDEN_IN_BUNDLE]
+    if not found:
+        return
+    shown = "\n".join(f"    {path.relative_to(dst)}" for path in found[:10])
+    more = f"\n    … 외 {len(found) - 10}개" if len(found) > 10 else ""
+    fail(
+        "배포 번들에 들어가면 안 되는 항목이 있습니다 — 패키징을 중단합니다.\n"
+        f"{shown}{more}\n"
+        "  pyproject.toml의 [tool.flet.app] path/exclude 를 확인하세요."
+    )
+
+
 def app_bundle(dst: Path) -> Path:
     """macOS 배포 폴더 안의 ``.app`` 번들 경로(vpk pack의 packDir)."""
     apps = sorted(dst.glob("*.app"))
@@ -684,6 +716,7 @@ def main() -> int:
 
     dst = stash_output(target)
     verify_artifact(dst, target)
+    verify_no_secrets(dst)
     if target == "windows":
         verify_vc_runtime_arch(dst)  # 서명·패키징 전에 잡아야 한다.
         # 앱 exe 서명(NPC_SIGN_* 설정 시). 미지정이면 미서명으로 계속한다.
