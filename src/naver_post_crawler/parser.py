@@ -44,7 +44,9 @@ _IMG_SRC_RES = tuple(
     re.compile(rf'(?<![\w-]){attr}\s*=\s*["\']([^"\']+)["\']', re.IGNORECASE)
     for attr in ("data-lazy-src", "src")
 )
-# 플레이스홀더로 인정하는 웹 URL 접두사(about:·data: 등 제외).
+# 평문 폴백에서 본문이 아닌 코드성 태그(내용까지 통째로 버린다).
+_NON_CONTENT_TAGS = ["script", "style", "noscript"]
+# 플레이스홀더·인라인 링크로 인정하는 웹 URL 접두사(about:·javascript:·data: 등 제외).
 _WEB_URL_PREFIXES = ("http://", "https://", "//")
 
 
@@ -127,13 +129,15 @@ def parse_cafe_body(content_html: str) -> ParsedBody:
 def _parse_plain(content_html: str) -> ParsedBody:
     """스마트에디터가 아닌 단순 HTML 본문에서 텍스트·이미지·동영상을 보존해 렌더링한다.
 
-    동영상 임베드(``<iframe>`` 등)를 동영상 플레이스홀더로 바꾸고, 블록 요소의
-    끝(``</p>``·``</div>`` 등)과 ``<br>``을 줄바꿈으로, ``<img>``는 이미지
-    플레이스홀더로 바꾼 뒤 나머지 태그를 걷어내 텍스트만 남긴다. 순서와 맥락을
-    최대한 보존하는 폴백이다.
+    script/style은 내용째 버리고, 동영상 임베드는 동영상 플레이스홀더로, 인라인
+    링크는 ``텍스트(URL)``로 바꾼다. 그다음 블록 요소의 끝(``</p>``·``</div>`` 등)과
+    ``<br>``을 줄바꿈으로, ``<img>``는 이미지 플레이스홀더로 바꾼 뒤 나머지 태그를
+    걷어내 텍스트만 남긴다. 순서와 맥락을 최대한 보존하는 폴백이다.
     """
     tree = HTMLParser(content_html)
+    tree.strip_tags(_NON_CONTENT_TAGS)
     _replace_media(tree)
+    _inline_links(tree)
     marked = _BR_TAG.sub("\n", tree.html or "")
     marked = _BLOCK_END_TAG.sub("\n", marked)
     marked = _IMG_TAG.sub(_plain_image_placeholder, marked)
@@ -164,6 +168,26 @@ def _replace_media(root: HTMLParser) -> None:
 def _replace_with_video(node: Node, src: str | None) -> None:
     src = (src or "").strip()
     node.replace_with(f"\n[동영상: {src}]\n" if src.startswith(_WEB_URL_PREFIXES) else "\n")
+
+
+def _inline_links(root: HTMLParser | Node) -> None:
+    """인라인 링크 뒤에 ``(URL)``을 덧붙여 본문에 ``텍스트(URL)``로 URL을 남긴다.
+
+    앵커 자체는 교체하지 않으므로 앵커 안의 ``<br>``·블록 구조(줄바꿈)가 보존된다.
+    웹 URL이 아닌 링크(``javascript:`` 등), 텍스트가 URL 그대로인 링크, 이미지를
+    감싼 링크(이미지 플레이스홀더가 따로 표기됨)는 그대로 둔다.
+    """
+    for link in root.css("a"):
+        href = (link.attributes.get("href") or "").strip()
+        text = link.text().strip()
+        if (
+            not href.startswith(_WEB_URL_PREFIXES)
+            or not text
+            or text == href
+            or link.css_first("img") is not None
+        ):
+            continue
+        link.insert_after(f"({href})")
 
 
 def _plain_image_placeholder(match: re.Match[str]) -> str:
@@ -269,6 +293,7 @@ def _render(module: ModuleClass, component: Node) -> str:
 
 def _render_text(component: Node) -> str:
     """se-text: 문단(.se-text-paragraph)을 줄 단위로 잇는다."""
+    _inline_links(component)
     lines = [_clean(p.text()) for p in component.css(".se-text-paragraph")]
     return "\n".join(lines).strip("\n")
 
@@ -377,6 +402,7 @@ def _render_legacy(classes: set[str], component: Node) -> str:
 
 def _render_legacy_text(component: Node) -> str:
     """se_paragraph: se_textarea의 텍스트를 <br> 기준 줄바꿈으로 잇는다."""
+    _inline_links(component)
     lines: list[str] = []
     for area in component.css(".se_textarea"):
         html = _BR_TAG.sub("\n", area.html or "")

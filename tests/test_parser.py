@@ -348,6 +348,13 @@ def _se2(inner: str) -> str:
     return f'<div class="post_ct  " id="viewTypeSelector">{inner}</div>'
 
 
+def test_plain_strips_script_style_and_noscript() -> None:
+    body = parse_post_body(
+        _se2("<p>본문</p><script>var x=1;</script><style>.a{}</style><noscript>n</noscript>")
+    )
+    assert body.text == "본문"
+
+
 def test_plain_ignores_non_http_iframe() -> None:
     body = parse_post_body(_se2('<iframe src="about:blank"></iframe>'))
     assert body.has_content is False
@@ -383,6 +390,58 @@ def test_plain_lazy_iframe_prefers_data_src_over_src() -> None:
     assert body.text == "[동영상: https://lazy.example/x]"
 
 
+def test_plain_link_wrapping_image_keeps_image_placeholder() -> None:
+    body = parse_post_body(
+        _se2(
+            '<p><a href="https://ex.example/e"><img src="https://i.example/p.png">사진 보기</a></p>'
+        )
+    )
+    assert body.text == "[이미지: https://i.example/p.png]\n사진 보기"
+
+
 def test_plain_audio_is_not_labeled_as_video() -> None:
     body = parse_post_body(_se2('<p>노래</p><audio><source src="https://a.example/s.mp3"></audio>'))
     assert body.text == "노래"
+
+
+def test_se_one_inline_link_keeps_url() -> None:
+    body = parse_post_body(
+        '<div class="se-main-container"><div class="se-component se-text">'
+        '<p class="se-text-paragraph">자세한 내용은 '
+        '<a href="https://ex.example/a">여기</a> 참고</p></div></div>'
+    )
+    assert body.text == "자세한 내용은 여기(https://ex.example/a) 참고"
+
+
+def test_legacy_inline_link_keeps_url() -> None:
+    body = parse_post_body(
+        '<div class="se3_view"><div class="se_component se_paragraph">'
+        '<p class="se_textarea">원문은 <a href="https://ex.example/b">이 글</a>입니다.</p>'
+        "</div></div>"
+    )
+    assert body.text == "원문은 이 글(https://ex.example/b)입니다."
+
+
+def test_plain_inline_link_keeps_url_but_not_when_text_is_the_url() -> None:
+    body = parse_post_body(
+        _se2(
+            '<p><a href="https://ex.example/c">스킨 사용법 ▶</a></p>'
+            '<p><a href="https://ex.example/d">https://ex.example/d</a></p>'
+            '<p><a href="javascript:void(0)">닫기</a></p>'
+        )
+    )
+    assert body.text == "스킨 사용법 ▶(https://ex.example/c)\nhttps://ex.example/d\n닫기"
+
+
+def test_plain_link_keeps_line_breaks_inside_anchor() -> None:
+    body = parse_post_body(_se2('<p><a href="https://ex.example/f">line1<br>line2</a></p>'))
+    assert body.text == "line1\nline2(https://ex.example/f)"
+
+
+def test_legacy_link_keeps_line_breaks_inside_anchor() -> None:
+    body = parse_post_body(
+        '<div class="se3_view"><div class="se_component se_paragraph">'
+        '<p class="se_textarea">x<a href="https://ex.example/g">L1<br>L2</a>z</p>'
+        "</div></div>"
+    )
+    assert body.text == "xL1\nL2(https://ex.example/g)z"
