@@ -13,6 +13,15 @@ MAIN_CONTAINER_SELECTOR = ".se-main-container"
 # 여러 se_doc_viewer 블록에 나뉘어 담긴다. 이 둘을 모두 감싸는 컨테이너의 마커다.
 LEGACY_CONTAINER_SELECTOR = ".se3_view"
 
+# 스마트에디터 2.0(대략 2015년 이전 글) 본문 영역. se-component 마커 없이 평범한
+# <p>/<span>/<img> HTML이 바로 담긴다. SE-ONE 글(se-viewer > se-main-container)과
+# SE 3.0 글(se3_view)도 같은 id를 쓰므로, 두 셀렉터보다 나중에 판별해야 한다.
+SE2_CONTAINER_SELECTOR = "#viewTypeSelector"
+
+# 스마트에디터 ONE·3.0의 구조 마커. #viewTypeSelector 안에 이 중 하나라도 있으면
+# SE2 글이 아니라 본문(se-main-container 등)만 빠진 간헐 오류 응답으로 본다.
+SMART_EDITOR_MARKER_SELECTOR = ".se-viewer, .se-component, .se_component, .se_doc_viewer"
+
 # 본문 영역의 끝을 표시하는 광고 포털 엘리먼트 id.
 # 이 엘리먼트 이후의 노드는 본문으로 취급하지 않는다.
 AD_PORTAL_ID = "ad-bottom-portal"

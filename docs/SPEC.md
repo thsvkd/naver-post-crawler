@@ -45,8 +45,19 @@ HTML 파싱만으로 충분하다.
 - **구버전 폴백**: `se-main-container`가 없는 옛 글(스마트에디터 SE 3.0, 주로
   외부 글을 가져온 `[공유]` 글)은 `se3_view`로 폴백한다. 본문이 여러
   `se_doc_viewer` 블록에 나뉘고 클래스가 언더스코어식(`se_paragraph`·`se_oglink`
-  등)이며, 글 제목(`se_documentTitle`)은 본문에서 제외한다. 둘 다 없을 때만
-  `ParseError`로 본다.
+  등)이며, 글 제목(`se_documentTitle`)은 본문에서 제외한다.
+- **SE 2.0 폴백**: 대략 2015년 이전 글(스마트에디터 2.0)은 `se-main-container`·
+  `se3_view`가 모두 없고, 본문이 모듈 마커 없는 평범한 `<p>`/`<span>`/`<img>`
+  HTML로 `#viewTypeSelector`(`post_ct`)에 담긴다. 카페 단순 에디터와 같은 평문
+  폴백으로 텍스트·이미지·동영상(`<iframe>` 등)을 보존해 렌더링한다(처리 규칙은
+  §5.1).
+  - SE-ONE·SE 3.0 글도 같은 `#viewTypeSelector` 아래에 있으므로 SE 2.0은 가장
+    나중에 판별한다.
+  - `#viewTypeSelector` 안에 스마트에디터 마커(`se-viewer`·`se-component`·
+    `se_component`·`se_doc_viewer`)가 있으면 SE 2.0 글이 아니라 본문만 빠진 간헐
+    오류 응답이다. 헤더(제목·작성자)를 본문으로 저장하지 않도록 `ParseError`로
+    올려 재요청한다.
+  - 셋 다 해당하지 않을 때만 `ParseError`로 본다.
 
 ## 4. 빈 글(내용 없는 글) 제외
 
@@ -97,6 +108,10 @@ HTML 파싱만으로 충분하다.
 | 인용구    | `> ` 들여쓰기                     |
 | 동영상    | `[동영상: <URL>]` 또는 `[동영상]` |
 | 구분선    | `──────────`                      |
+
+- **평문 폴백(SE 2.0·카페 단순 에디터)**: 동영상은 웹 URL일 때만 표기하며, `<video>`(하위 `<source>` 포함)와
+  `<object>`(하위 `<embed>` 포함)는 한 번만 표기하고, 지연 로딩 `<iframe>`은
+  `data-src`를 `src`보다 우선한다. `<audio>`는 동영상으로 표기하지 않는다.
 
 ## 6. 동작·운영 요구사항
 

@@ -83,6 +83,66 @@ LEGACY_POST = """
 """
 
 
+# 스마트에디터 2.0(SE2) 글(대략 2015년 이전). se-main-container·se3_view가 모두
+# 없고, 본문이 se-component 없는 평범한 <p>/<span>/<img> HTML로
+# #viewTypeSelector(post_ct)에 바로 담긴다. 실제 응답(blogpeople/150083248325)을 축약.
+SE2_POST = """
+<div class="_postView">
+  <div class="post_tit_area"><h3>제목은 본문에 없어야 한다</h3></div>
+  <div class="post_ct  " id="viewTypeSelector">
+    <p><span style="font-size:10pt;"><br></span></p>
+    <p align="justify"><span>네이버 블로그를 시작하신 여러분, 환영합니다! </span
+      ><span>(와아~!!!!</span><span>)</span></p>
+    <p align="justify"><a href="http://m.gfmarket.naver.com/sticker/detail/code/blogc"
+      ><img class="_sticker_img"
+        src="https://storep-phinf.pstatic.net/blogc/original_11.png?type=p100_100"
+      ></a>&nbsp;</p>
+    <p align="justify"><span>1. 블로그 제목과 닉네임을 설정해볼까요?</span></p>
+  </div>
+</div>
+"""
+
+# 실제 SE-ONE 응답 구조: se-main-container가 #viewTypeSelector 안에 있고, 같은
+# 컨테이너의 se-viewer 헤더에 제목·작성자가 함께 들어 있다(blogpeople/224475446555 축약).
+SE_ONE_IN_VIEW_TYPE_SELECTOR = """
+<div class="post_ct   wrap_rabbit " id="viewTypeSelector">
+  <div class="se-viewer se-theme-default">
+    <div class="se-component se-documentTitle"><div class="se-title-text">헤더 제목</div></div>
+    <span class="se-author">헤더 작성자</span>
+    <div class="se-main-container">
+      <div class="se-component se-text">
+        <div class="se-text-paragraph">SE-ONE 본문.</div>
+      </div>
+    </div>
+  </div>
+</div>
+"""
+
+# 위 응답에서 se-main-container만 빠진 간헐 오류 응답(헤더 셸만 남음).
+SE_ONE_SHELL_WITHOUT_MAIN = """
+<div class="post_ct   wrap_rabbit " id="viewTypeSelector">
+  <div class="se-viewer se-theme-default">
+    <div class="se-component se-documentTitle"><div class="se-title-text">헤더 제목</div></div>
+    <span class="se-author">헤더 작성자</span>
+  </div>
+</div>
+"""
+
+# 동영상만 올린 SE2 글.
+SE2_VIDEO_ONLY_POST = """
+<div class="post_ct  " id="viewTypeSelector">
+  <p><iframe src="https://serviceapi.nmv.naver.com/flash/convertIframeTag.nhn?vid=ABC"></iframe></p>
+</div>
+"""
+
+SE2_EMPTY_POST = """
+<div class="post_ct  " id="viewTypeSelector">
+  <p><span style="font-size:10pt;"><br></span></p>
+  <p>&nbsp;</p>
+</div>
+"""
+
+
 def test_renders_text_paragraphs_with_blank_line() -> None:
     body = parse_post_body(FULL_POST)
     assert "안녕하세요." in body.text
@@ -125,6 +185,41 @@ def test_nested_layout_components_are_extracted() -> None:
 def test_missing_container_raises() -> None:
     with pytest.raises(ParseError):
         parse_post_body("<html><body>본문 없음</body></html>")
+
+
+def test_se2_post_text_and_images_are_extracted_in_order() -> None:
+    body = parse_post_body(SE2_POST)
+    assert body.has_content is True
+    assert body.text == (
+        "네이버 블로그를 시작하신 여러분, 환영합니다! (와아~!!!!)\n\n"
+        "[이미지: https://storep-phinf.pstatic.net/blogc/original_11.png?type=p100_100]\n\n"
+        "1. 블로그 제목과 닉네임을 설정해볼까요?"
+    )
+
+
+def test_se_one_inside_view_type_selector_excludes_header() -> None:
+    body = parse_post_body(SE_ONE_IN_VIEW_TYPE_SELECTOR)
+    assert body.text == "SE-ONE 본문."
+
+
+def test_se_one_shell_without_main_container_still_raises() -> None:
+    # 간헐 오류 응답은 SE2로 오인하지 말고 ParseError로 올려 재요청되게 한다.
+    with pytest.raises(ParseError):
+        parse_post_body(SE_ONE_SHELL_WITHOUT_MAIN)
+
+
+def test_se2_video_only_post_keeps_video_placeholder() -> None:
+    body = parse_post_body(SE2_VIDEO_ONLY_POST)
+    assert body.has_content is True
+    assert body.text == (
+        "[동영상: https://serviceapi.nmv.naver.com/flash/convertIframeTag.nhn?vid=ABC]"
+    )
+
+
+def test_se2_empty_post_has_no_content_without_raising() -> None:
+    body = parse_post_body(SE2_EMPTY_POST)
+    assert body.has_content is False
+    assert body.text == ""
 
 
 def test_legacy_post_text_with_linebreaks() -> None:
@@ -247,3 +342,47 @@ def test_cafe_legacy_se3_fallback() -> None:
     body = parse_cafe_body(LEGACY_POST)
     assert body.has_content is True
     assert "첫 줄." in body.text
+
+
+def _se2(inner: str) -> str:
+    return f'<div class="post_ct  " id="viewTypeSelector">{inner}</div>'
+
+
+def test_plain_ignores_non_http_iframe() -> None:
+    body = parse_post_body(_se2('<iframe src="about:blank"></iframe>'))
+    assert body.has_content is False
+    assert body.text == ""
+
+
+def test_plain_video_with_source_renders_single_placeholder() -> None:
+    body = parse_post_body(
+        _se2('<video src="https://v.example/a.mp4"><source src="https://v.example/a.mp4"></video>')
+    )
+    assert body.text == "[동영상: https://v.example/a.mp4]"
+
+
+def test_plain_object_embed_renders_single_placeholder() -> None:
+    body = parse_post_body(
+        _se2(
+            '<object data="http://f.example/m.swf">'
+            '<param name="movie" value="http://f.example/m.swf">'
+            '<embed src="http://f.example/m.swf"></object>'
+        )
+    )
+    assert body.has_content is True
+    assert body.text == "[동영상: http://f.example/m.swf]"
+    # embed 없이 data 속성만 있는 플래시 object도 동영상으로 보존한다.
+    data_only = parse_post_body(_se2('<object data="http://f.example/n.swf"></object>'))
+    assert data_only.text == "[동영상: http://f.example/n.swf]"
+
+
+def test_plain_lazy_iframe_prefers_data_src_over_src() -> None:
+    body = parse_post_body(
+        _se2('<iframe data-src="https://lazy.example/x" src="about:blank"></iframe>')
+    )
+    assert body.text == "[동영상: https://lazy.example/x]"
+
+
+def test_plain_audio_is_not_labeled_as_video() -> None:
+    body = parse_post_body(_se2('<p>노래</p><audio><source src="https://a.example/s.mp3"></audio>'))
+    assert body.text == "노래"

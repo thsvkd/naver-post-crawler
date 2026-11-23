@@ -19,6 +19,8 @@ from .enums import (
     LEGACY_CONTAINER_SELECTOR,
     LEGACY_CONTENT_MODULE_CLASSES,
     MAIN_CONTAINER_SELECTOR,
+    SE2_CONTAINER_SELECTOR,
+    SMART_EDITOR_MARKER_SELECTOR,
     LegacyModuleClass,
     ModuleClass,
 )
@@ -42,6 +44,8 @@ _IMG_SRC_RES = tuple(
     re.compile(rf'(?<![\w-]){attr}\s*=\s*["\']([^"\']+)["\']', re.IGNORECASE)
     for attr in ("data-lazy-src", "src")
 )
+# 플레이스홀더로 인정하는 웹 URL 접두사(about:·data: 등 제외).
+_WEB_URL_PREFIXES = ("http://", "https://", "//")
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,16 +60,19 @@ def parse_post_body(html: str) -> ParsedBody:
     """PostView HTML에서 본문 텍스트를 추출한다.
 
     스마트에디터 ONE(``se-main-container``)을 먼저 시도하고, 없으면 구버전
-    SE 3.0(``se3_view``) 포맷으로 폴백한다. 둘 다 없을 때만 실패로 본다.
+    SE 3.0(``se3_view``), 그다음 SE 2.0(``#viewTypeSelector``) 포맷으로 폴백한다.
+    셋 다 없을 때만 실패로 본다. SE 2.0 본문은 모듈 마커가 없는 평범한 HTML이라
+    카페 단순 에디터와 같은 :func:`_parse_plain`으로 렌더링한다.
 
     Args:
         html: PostView 페이지 전체 HTML.
 
     Returns:
-        렌더링된 본문 텍스트와, 실제 사용자 콘텐츠 모듈이 하나라도 있는지 여부.
+        렌더링된 본문 텍스트와, 실제 사용자 콘텐츠가 하나라도 있는지 여부.
 
     Raises:
-        ParseError: 본문 컨테이너(se-main-container/se3_view)를 모두 찾지 못한 경우.
+        ParseError: 본문 컨테이너(se-main-container/se3_view/#viewTypeSelector)를
+            모두 찾지 못한 경우.
     """
     tree = HTMLParser(html)
     container = tree.css_first(MAIN_CONTAINER_SELECTOR)
@@ -76,7 +83,15 @@ def parse_post_body(html: str) -> ParsedBody:
     if legacy is not None:
         return _parse_legacy(legacy)
 
-    raise ParseError("본문 컨테이너(se-main-container/se3_view)를 찾을 수 없습니다.")
+    # SE-ONE 페이지도 같은 id 아래 se-viewer 헤더를 두므로, 스마트에디터 마커가
+    # 있으면 main만 빠진 간헐 오류 응답이다. SE2로 오인하지 않고 ParseError로 올린다.
+    se2 = tree.css_first(SE2_CONTAINER_SELECTOR)
+    if se2 is not None and se2.css_first(SMART_EDITOR_MARKER_SELECTOR) is None:
+        return _parse_plain(se2.html or "")
+
+    raise ParseError(
+        "본문 컨테이너(se-main-container/se3_view/#viewTypeSelector)를 찾을 수 없습니다."
+    )
 
 
 def parse_cafe_body(content_html: str) -> ParsedBody:
@@ -110,17 +125,45 @@ def parse_cafe_body(content_html: str) -> ParsedBody:
 
 
 def _parse_plain(content_html: str) -> ParsedBody:
-    """스마트에디터가 아닌 단순 HTML 본문에서 텍스트·이미지를 보존해 렌더링한다.
+    """스마트에디터가 아닌 단순 HTML 본문에서 텍스트·이미지·동영상을 보존해 렌더링한다.
 
-    블록 요소의 끝(``</p>``·``</div>`` 등)과 ``<br>``을 줄바꿈으로, ``<img>``는
-    이미지 플레이스홀더로 바꾼 뒤 나머지 태그를 걷어내 텍스트만 남긴다. 순서와
-    맥락을 최대한 보존하는 폴백이다.
+    동영상 임베드(``<iframe>`` 등)를 동영상 플레이스홀더로 바꾸고, 블록 요소의
+    끝(``</p>``·``</div>`` 등)과 ``<br>``을 줄바꿈으로, ``<img>``는 이미지
+    플레이스홀더로 바꾼 뒤 나머지 태그를 걷어내 텍스트만 남긴다. 순서와 맥락을
+    최대한 보존하는 폴백이다.
     """
-    marked = _BR_TAG.sub("\n", content_html)
+    tree = HTMLParser(content_html)
+    _replace_media(tree)
+    marked = _BR_TAG.sub("\n", tree.html or "")
     marked = _BLOCK_END_TAG.sub("\n", marked)
     marked = _IMG_TAG.sub(_plain_image_placeholder, marked)
     text = _finalize(_clean(HTMLParser(marked).text()))
     return ParsedBody(text=text, has_content=bool(text))
+
+
+def _replace_media(root: HTMLParser) -> None:
+    """동영상 임베드를 SE-ONE의 se-video와 같은 ``[동영상: URL]`` 텍스트로 바꾼다.
+
+    ``<video>``·``<object>``는 하위 ``<source>``·``<embed>``까지 한 덩어리로 바꿔
+    같은 동영상이 두 번 표기되지 않게 한다. 웹 URL이 아니면(``about:blank`` 등)
+    표기 없이 지운다. ``<audio>``는 동영상이 아니므로 건드리지 않는다.
+    """
+    for video in root.css("video"):
+        source = video.css_first("source")
+        alt = source.attributes.get("src") if source is not None else None
+        _replace_with_video(video, video.attributes.get("src") or alt)
+    for obj in root.css("object"):
+        embed = obj.css_first("embed")
+        alt = embed.attributes.get("src") if embed is not None else None
+        _replace_with_video(obj, obj.attributes.get("data") or alt)
+    for frame in root.css("iframe, embed"):
+        attrs = frame.attributes
+        _replace_with_video(frame, attrs.get("data-src") or attrs.get("src"))
+
+
+def _replace_with_video(node: Node, src: str | None) -> None:
+    src = (src or "").strip()
+    node.replace_with(f"\n[동영상: {src}]\n" if src.startswith(_WEB_URL_PREFIXES) else "\n")
 
 
 def _plain_image_placeholder(match: re.Match[str]) -> str:
