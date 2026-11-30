@@ -20,9 +20,9 @@ from __future__ import annotations
 
 import re
 
-import flet_template
 import pytest
 
+import flet_template
 from naver_post_crawler import gui as gui_mod
 
 # flet 0.85 빌드 템플릿의 windows/runner/main.cpp에서 패치와 관련된 부분만 발췌한 것.

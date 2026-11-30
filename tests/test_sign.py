@@ -17,6 +17,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+
 import sign
 
 # sign.py가 읽는 환경변수 전부. 테스트마다 전부 지워 '미설정' 상태를 결정적으로 만든다.

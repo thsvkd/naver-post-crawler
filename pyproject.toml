@@ -58,6 +58,10 @@ dev = ["pytest>=9.0.3", "ruff>=0.15.13", "flet-cli==0.85.1"]
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+# first-party 판정 경로를 고정한다. 기본값(저장소 루트 포함)이면 빌드가 만든 루트의
+# build/ 폴더 유무에 따라 scripts의 `import build`가 first-party/third-party로 갈려,
+# 빌드를 돌린 머신과 새 클론의 import 정렬 결과가 달라진다.
+src = ["src", "scripts"]
 
 [tool.ruff.lint]
 # yt-knowledge-extractor와 같은 설정을 쓴다(두 저장소의 빌드·배포 스크립트를 서로

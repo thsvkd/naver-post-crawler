@@ -13,7 +13,6 @@ import tomllib
 from pathlib import Path
 
 import _common
-
 import naver_post_crawler
 
 _REPO_ROOT = Path(__file__).parents[1]

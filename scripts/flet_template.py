@@ -45,7 +45,6 @@ import zipfile
 from pathlib import Path
 
 from _common import REPO_ROOT, fail, info
-
 from naver_post_crawler.credentials import WINDOWS_TARGETS
 
 # flet이 릴리스마다 올리는 공식 빌드 템플릿(zip). flet_cli가 쓰는 것과 같은 파일이라

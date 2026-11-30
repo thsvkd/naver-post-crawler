@@ -37,7 +37,6 @@ from pathlib import Path
 import flet_template
 import sign
 from _common import REPO_ROOT, check, fail, info, require_uv, run, sync_version
-
 from naver_post_crawler.velopack_update import REPO_URL
 
 # flet build 메타데이터.

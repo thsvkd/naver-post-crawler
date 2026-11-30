@@ -18,9 +18,9 @@ from __future__ import annotations
 
 import re
 
-import flet_template
 import pytest
 
+import flet_template
 from naver_post_crawler import credentials
 
 _WIDTH, _HEIGHT = 760, 720
