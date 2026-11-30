@@ -8,6 +8,8 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -239,6 +241,104 @@ def test_unverifiable_commit_is_blocked() -> None:
     """대조할 수 없으면 통과시키지 않는다 — 모르는 채 올리는 것이 막으려는 사고다."""
     assert _plan(existing_assets=["releases.osx.json"], tag_sha=None).error is not None
     assert _plan(existing_assets=["releases.osx.json"], head_sha=None).error is not None
+
+
+# -- 태그 커밋 조회 ------------------------------------------------------------------
+# 실측 버그: 첫 플랫폼이 만든 릴리스는 draft인데, GitHub는 draft의 태그를 공개 전까지 만들지
+# 않는다. commits/<tag> 조회가 422로 실패해 두 번째 플랫폼이 정상 흐름에서 항상 "커밋을
+# 확인하지 못했습니다"로 막혔다. draft에는 create가 --target으로 고정한 커밋이 남아 있다.
+_SHA = "b8fde7c19fd7f52af04bf549f3ea22df23710c3d"
+_TAG = "v0.3.1"
+_NO_TAG = "gh: No commit found for SHA: v0.3.1 (HTTP 422)"  # draft에서 실측한 stderr
+
+
+def _fake_gh(
+    monkeypatch,
+    *,
+    commits: tuple[int, str, str],
+    view: tuple[int, str] = (1, ""),
+    calls: list[str] | None = None,
+) -> None:
+    """gh의 두 조회를 흉내 낸다. 명령 전체를 단언해 실제 gh 출력 계약(--jq, --json)을 고정한다.
+
+    ``commits``는 (returncode, stdout, stderr), ``view``는 (returncode, stdout)이다.
+    """
+
+    def fake_run(cmd, *args, **kwargs):
+        if cmd[:2] == ["gh", "api"]:
+            assert cmd == ["gh", "api", f"repos/{{owner}}/{{repo}}/commits/{_TAG}", "--jq", ".sha"]
+            if calls is not None:
+                calls.append("commits")
+            return subprocess.CompletedProcess(cmd, *commits)
+        if cmd[:3] == ["gh", "release", "view"]:
+            assert cmd == ["gh", "release", "view", _TAG, "--json", "targetCommitish,isDraft"]
+            if calls is not None:
+                calls.append("view")
+            return subprocess.CompletedProcess(cmd, view[0], view[1], "")
+        raise AssertionError(f"예상치 못한 명령: {cmd}")
+
+    monkeypatch.setattr(deploy.subprocess, "run", fake_run)
+
+
+def _release_json(target: str, *, draft: bool) -> str:
+    return json.dumps({"targetCommitish": target, "isDraft": draft})
+
+
+def test_draft_tag_resolves_to_the_pinned_target_commit(monkeypatch) -> None:
+    _fake_gh(monkeypatch, commits=(1, "", _NO_TAG), view=(0, _release_json(_SHA, draft=True)))
+
+    assert deploy.tag_commit(_TAG) == _SHA
+
+
+def test_published_tag_resolves_through_the_tag_itself(monkeypatch) -> None:
+    calls: list[str] = []
+    _fake_gh(monkeypatch, commits=(0, _SHA + "\n", ""), calls=calls)
+
+    assert deploy.tag_commit(_TAG) == _SHA
+    assert calls == ["commits"], "태그가 있으면 릴리스 메타를 볼 이유가 없다"
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "main",  # 브랜치는 움직인다
+        _SHA[:7],  # 축약 SHA
+        _SHA.upper(),
+        _SHA + "x",
+    ],
+)
+def test_draft_target_that_is_not_a_full_sha_is_unverifiable(monkeypatch, target: str) -> None:
+    """커밋으로 대조할 수 없는 값이면 모르는 채 통과시키지 않는다."""
+    _fake_gh(monkeypatch, commits=(1, "", _NO_TAG), view=(0, _release_json(target, draft=True)))
+
+    assert deploy.tag_commit(_TAG) is None
+
+
+def test_published_release_never_falls_back_to_target(monkeypatch) -> None:
+    """공개된 릴리스의 targetCommitish는 태그와 어긋날 수 있다(태그를 옮겼거나 이미 있던 경우)."""
+    _fake_gh(monkeypatch, commits=(1, "", _NO_TAG), view=(0, _release_json(_SHA, draft=False)))
+
+    assert deploy.tag_commit(_TAG) is None
+
+
+def test_transient_lookup_failure_is_not_read_as_missing_tag(monkeypatch) -> None:
+    """5xx·rate limit·네트워크 실패는 "태그 없음"이 아니다 — 릴리스 메타로 넘어가지 않는다."""
+    calls: list[str] = []
+    _fake_gh(
+        monkeypatch,
+        commits=(1, "", "gh: Server Error (HTTP 502)"),
+        view=(0, _release_json(_SHA, draft=True)),
+        calls=calls,
+    )
+
+    assert deploy.tag_commit(_TAG) is None
+    assert calls == ["commits"]
+
+
+def test_failed_release_view_is_unverifiable(monkeypatch) -> None:
+    _fake_gh(monkeypatch, commits=(1, "", _NO_TAG), view=(1, ""))
+
+    assert deploy.tag_commit(_TAG) is None
 
 
 def test_force_bypasses_every_release_gate() -> None:

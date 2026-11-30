@@ -67,6 +67,7 @@ import build as build_script
 from _common import REPO_ROOT, check, fail, info, pyproject_version
 
 _VERSION_TAG_RE = re.compile(r"^v\d+\.\d+\.\d+$")
+_SHA_RE = re.compile(r"[0-9a-f]{40}")  # git rev-parse와 --target이 쓰는 전체 소문자 SHA
 _GUIDE_PATH = REPO_ROOT / "scripts" / "release_notes_guide.md"
 _CLAUDE_TIMEOUT = 300  # 커밋 로그 요약이라 5분이면 충분히 여유 있다.
 
@@ -117,6 +118,18 @@ def tag_commit(tag: str) -> str | None:
     로컬 저장소에 ``git fetch`` 전까지 존재하지 않아서, 로컬만 보면 "태그를 못 찾음"을
     "커밋이 다름"으로 오판한다. ``commits/<ref>`` 엔드포인트는 경량·주석 태그를 모두
     커밋으로 풀어 주므로 태그 종류를 따질 필요가 없다.
+
+    draft 릴리스는 예외다. GitHub는 draft의 태그를 공개할 때까지 만들지 않아서 위 조회가
+    HTTP 422로 실패한다(두 번째 플랫폼이 첫 플랫폼의 draft에 붙는 정상 흐름이 바로 이
+    경우다). 그때만 릴리스의 ``targetCommitish``를 쓴다 — 첫 플랫폼이 ``--target``으로
+    고정한 커밋이고, 공개 시 태그가 그 커밋에 만들어진다. 범위를 이렇게 좁히는 이유:
+
+    - 422가 아닌 실패(5xx·rate limit·네트워크)는 "태그 없음"이 아니다.
+    - 공개된 릴리스의 ``targetCommitish``는 태그와 어긋날 수 있다(태그를 옮겼거나, 생성
+      당시 태그가 이미 있어 ``--target``이 무시된 경우).
+    - 브랜치 이름처럼 움직이는 값은 커밋으로 대조할 수 없다.
+
+    이 중 하나라도 해당하면 ``None``(대조 불가 → 배포 중단)을 돌려준다.
     """
     proc = subprocess.run(
         ["gh", "api", f"repos/{{owner}}/{{repo}}/commits/{tag}", "--jq", ".sha"],
@@ -124,9 +137,21 @@ def tag_commit(tag: str) -> str | None:
         capture_output=True,
         text=True,
     )
+    if proc.returncode == 0:
+        return proc.stdout.strip() or None
+    if "HTTP 422" not in proc.stderr:
+        return None
+    proc = subprocess.run(
+        ["gh", "release", "view", tag, "--json", "targetCommitish,isDraft"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+    )
     if proc.returncode != 0:
         return None
-    return proc.stdout.strip() or None
+    release = json.loads(proc.stdout or "{}")
+    target = release.get("targetCommitish", "")
+    return target if release.get("isDraft") and _SHA_RE.fullmatch(target) else None
 
 
 def project_name() -> str:
