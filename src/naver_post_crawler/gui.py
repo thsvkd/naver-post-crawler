@@ -140,13 +140,15 @@ class CrawlerGUI:
         self._pending_update: object | None = None
         # 적용(다운로드~재시작) 진행 중 버튼 재클릭으로 중복 실행되는 것을 막는 재진입 가드.
         self._applying = False
+        # 시작 확인과 버튼 확인이 겹치지 않게 한다(_check_updates 참고).
+        self._check_lock = threading.Lock()
         self._build()
         # 데몬 스레드라 창을 닫으면 함께 종료된다.
         self._render_thread = threading.Thread(
             target=self._ui_ticker, name="gui-render-tick", daemon=True
         )
         self._render_thread.start()
-        # 시작 시 조용히(비대화형) 업데이트를 확인한다. 네트워크는 백그라운드로 돌린다.
+        # 시작 시 비대화형으로 업데이트를 확인하고 결과를 표시한다. 네트워크는 백그라운드로 돌린다.
         self.page.run_thread(self._auto_check_updates)
 
     # -- UI 구성 ---------------------------------------------------------
@@ -468,7 +470,7 @@ class CrawlerGUI:
             self.update_status.update()
 
     def _auto_check_updates(self) -> None:
-        """시작 워커 — 설치본 유지보수를 먼저 하고, 이어서 조용히 업데이트를 확인한다.
+        """시작 워커 — 설치본 유지보수를 먼저 하고, 이어서 업데이트를 확인한다.
 
         유지보수(``App().run()``)를 건너뛰면 업데이트할 때마다 이전 전체 패키지가 그대로
         쌓인다. velopack은 네이티브 모듈이라 import만으로도 느려서 이 워커 스레드에서만 부른다.
@@ -479,7 +481,6 @@ class CrawlerGUI:
     def _on_update_click(self) -> None:
         """업데이트 버튼 클릭 — 아직 미확인이면 확인을, 새 버전이 있으면 적용한다."""
         if self._pending_update is None:
-            self._set_update_status("업데이트 확인 중…", self._muted_color)
             self.page.run_thread(lambda: self._check_updates(manual=True))
             return
         if self._applying:
@@ -497,8 +498,24 @@ class CrawlerGUI:
         설치본이 아니면 확인 자체를 하지 않는다. Velopack의 ``UpdateManager``는 생성 시점에
         설치 컨텍스트를 요구해서, 개발 실행에서는 ``RuntimeError("This application is not
         properly installed")``로 죽는다 — 그걸 "업데이트 확인 실패"로 보여 주면 사용자에게는
-        고장으로 보인다(실측 확인).
+        고장으로 보인다(실측 확인). 이 안내는 버튼을 눌렀을 때(``manual``)만 띄운다.
+
+        설치본에서는 시작 시 확인이든 버튼이든 결과(새 버전·최신·실패)를 **항상** 화면에
+        남긴다. 시작 시 결과를 "새 버전"일 때만 보여 주면, 실패했을 때 "현재 버전 vX"만 남아
+        사용자는 최신으로 착각하고 버튼을 눌러야 그제서야 새 버전을 보게 된다.
+
+        확인은 한 번에 하나만 돈다. 시작 확인이 느린 네트워크에 묶인 동안 버튼으로 두 번째
+        확인이 겹치면, 늦게 끝난 쪽이 "다운로드 중…" 같은 더 최신 상태를 덮어쓴다. 이미
+        "확인 중…"이 떠 있으므로 겹친 호출은 아무것도 하지 않고 돌아간다.
         """
+        if not self._check_lock.acquire(blocking=False):
+            return
+        try:
+            self._check_updates_once(manual)
+        finally:
+            self._check_lock.release()
+
+    def _check_updates_once(self, manual: bool) -> None:
         if not velopack_update.is_installed():
             if manual:
                 self._set_update_status(
@@ -507,12 +524,12 @@ class CrawlerGUI:
                     self._muted_color,
                 )
             return
+        self._set_update_status("업데이트 확인 중…", self._muted_color)
         try:
             info = velopack_update.check()
         except Exception as exc:
             logger.warning("업데이트 확인 실패", exc_info=True)
-            if manual:
-                self._set_update_status(f"업데이트 확인 실패: {exc}", ft.Colors.AMBER)
+            self._set_update_status(f"업데이트 확인 실패: {exc}", ft.Colors.AMBER)
             return
         if info is not None:
             version = velopack_update.target_version(info)
@@ -525,7 +542,7 @@ class CrawlerGUI:
             self._set_update_status(
                 f"새 버전 v{version} 사용 가능 (현재 v{__version__})", ft.Colors.GREEN
             )
-        elif manual:
+        else:
             self._set_update_status(f"최신 버전입니다 (v{__version__}).", self._muted_color)
 
     def _reset_applying(self) -> None:

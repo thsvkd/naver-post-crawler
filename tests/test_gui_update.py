@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -27,6 +28,7 @@ def _update_gui() -> CrawlerGUI:
     gui._muted_color = None  # type: ignore[assignment]
     gui._pending_update = None  # type: ignore[assignment]
     gui._applying = False  # type: ignore[assignment]
+    gui._check_lock = threading.Lock()  # type: ignore[assignment]
     gui._set_update_status = lambda msg, color=None: None  # type: ignore[method-assign]
     return gui
 
@@ -153,3 +155,99 @@ def test_installed_run_still_checks(monkeypatch: pytest.MonkeyPatch) -> None:
     gui = _update_gui()
 
     gui._check_updates(manual=True)  # 예외 없이 "최신" 경로로 끝나야 한다
+
+
+# -- 시작 시 자동 확인의 결과 표시 -----------------------------------------------------------
+# 실측 증상: 시작 시 확인 결과가 "새 버전 있음"일 때만 화면에 나왔다. 실패하거나 최신이면
+# 아무것도 바뀌지 않아 "현재 버전 vX"만 남고, 사용자는 최신으로 착각한다. 버튼을 눌러야
+# 그제서야 새 버전이 보였다. 시작 시에도 결과를 항상 화면에 남겨야 한다.
+
+
+def _recording_gui(monkeypatch: pytest.MonkeyPatch, events: list[str]) -> CrawlerGUI:
+    """상태 문구와 확인 호출을 한 줄 순서로 기록하는 GUI(설치본 시작 시나리오)."""
+    monkeypatch.setattr(gui_mod.velopack_update, "is_installed", lambda: True)
+    gui = _update_gui()
+    gui._set_update_status = lambda msg, color=None: events.append(f"status:{msg}")  # type: ignore[method-assign]
+    return gui
+
+
+def test_startup_check_failure_is_shown(monkeypatch: pytest.MonkeyPatch) -> None:
+    # covers: Test-O1
+    events: list[str] = []
+    gui = _recording_gui(monkeypatch, events)
+
+    def offline():
+        raise OSError("network unreachable")
+
+    monkeypatch.setattr(gui_mod.velopack_update, "check", offline)
+
+    gui._check_updates(manual=False)
+
+    assert events, "시작 시 확인이 실패해도 화면에 알려야 한다"
+    assert "업데이트 확인 실패" in events[-1], f"마지막 상태가 실패를 알려야 한다: {events}"
+    assert gui._pending_update is None
+
+
+def test_startup_up_to_date_is_shown(monkeypatch: pytest.MonkeyPatch) -> None:
+    # covers: Test-O2
+    events: list[str] = []
+    gui = _recording_gui(monkeypatch, events)
+    monkeypatch.setattr(gui_mod.velopack_update, "check", lambda: None)
+
+    gui._check_updates(manual=False)
+
+    assert events, "시작 시 최신이어도 확인 결과를 화면에 남겨야 한다"
+    assert "최신 버전입니다" in events[-1], f"마지막 상태가 최신임을 알려야 한다: {events}"
+
+
+def test_startup_shows_checking_before_network_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    # covers: Test-O3
+    events: list[str] = []
+    gui = _recording_gui(monkeypatch, events)
+    monkeypatch.setattr(gui_mod.velopack_update, "check", lambda: events.append("check"))
+
+    gui._check_updates(manual=False)
+
+    assert "check" in events
+    before = events[: events.index("check")]
+    assert any("업데이트 확인 중" in e for e in before), (
+        f"네트워크 확인 전에 '확인 중'을 보여야 한다: {events}"
+    )
+
+
+def test_startup_dev_run_stays_silent(monkeypatch: pytest.MonkeyPatch) -> None:
+    # covers: Test-O4 (개발 실행에서는 확인하지 않으며, 시작할 때마다 안내 문구를 띄우지 않는다)
+    events: list[str] = []
+    monkeypatch.setattr(gui_mod.velopack_update, "is_installed", lambda: False)
+    monkeypatch.setattr(gui_mod.velopack_update, "check", lambda: events.append("check"))
+    gui = _update_gui()
+    gui._set_update_status = lambda msg, color=None: events.append(f"status:{msg}")  # type: ignore[method-assign]
+
+    gui._check_updates(manual=False)
+
+    assert events == []
+
+
+def test_overlapping_check_starts_no_second_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    # covers: Test-O5
+    # 시작 확인이 느린 네트워크에 묶인 동안 버튼을 누르면 두 번째 확인이 동시에 돌았다.
+    # 늦게 끝난 쪽이 "다운로드 중…"이나 "새 버전 사용 가능"을 실패/최신 문구로 덮어쓴다.
+    events: list[str] = []
+    gui = _recording_gui(monkeypatch, events)
+
+    def slow_check():
+        events.append("check")
+        if events.count("check") == 1:
+            gui._check_updates(manual=True)  # 시작 확인이 진행 중일 때 버튼 클릭
+        return None
+
+    monkeypatch.setattr(gui_mod.velopack_update, "check", slow_check)
+
+    gui._check_updates(manual=False)
+
+    assert events.count("check") == 1, f"확인은 한 번에 하나만 돌아야 한다: {events}"
+    assert "최신 버전입니다" in events[-1], f"진행 중이던 확인의 결과는 그대로 표시: {events}"
+
+    gui._check_updates(manual=True)  # 앞 확인이 끝난 뒤의 클릭은 다시 확인해야 한다
+
+    assert events.count("check") == 2, f"끝난 확인이 다음 확인을 막으면 안 된다: {events}"
