@@ -26,3 +26,4 @@ __pycache__/
 # 에이전트·도구 상태 (프로젝트 산출물 아님)
 .claude/
 .omc/
+.codegraph/
